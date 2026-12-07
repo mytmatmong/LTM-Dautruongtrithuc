@@ -101,6 +101,12 @@ static void test_session_operations(void) {
     /* Session 2 đang hợp lệ */
     rc = db_session_validate(db, sess2, &val_user_id, val_username, sizeof(val_username));
     assert(rc == DB_SUCCESS);
+    /* Cleanup from the superseded route must leave the new login valid. */
+    db_session_invalidate(db, sess1);
+    assert(db_session_validate(db, sess2, &val_user_id, NULL, 0) == DB_SUCCESS);
+    /* A duplicate primary key must roll back the previous session update. */
+    assert(db_session_create(db, sess1, user1_id, 3600) != DB_SUCCESS);
+    assert(db_session_validate(db, sess2, &val_user_id, NULL, 0) == DB_SUCCESS);
 
     /* 4. Logout / Hủy session 2 */
     rc = db_session_invalidate(db, sess2);
@@ -239,6 +245,24 @@ static void test_round_history_transaction_commit(void) {
     rc = db_round_record_history_tx(db, &tx);
     assert(rc == DB_SUCCESS);
 
+    /* A duplicate must preserve the existing answer, scores and log. */
+    tx.answers[0].choice[0] = 'D';
+    assert(db_round_record_history_tx(db, &tx) != DB_SUCCESS);
+    sqlite3_stmt *original = NULL;
+    assert(sqlite3_prepare_v2(db, "SELECT choice FROM answers WHERE user_id=?",
+                              -1, &original, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_int64(original, 1, u1) == SQLITE_OK);
+    assert(sqlite3_step(original) == SQLITE_ROW);
+    assert(strcmp((const char *)sqlite3_column_text(original, 0), "A") == 0);
+    sqlite3_finalize(original);
+    tx.round_id = 2;
+    tx.answers[1].user_id = u1;
+    assert(db_round_record_history_tx(db, &tx) != DB_SUCCESS);
+    assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM rounds WHERE round_id=2",
+                              -1, &original, NULL) == SQLITE_OK);
+    assert(sqlite3_step(original) == SQLITE_ROW && sqlite3_column_int(original, 0) == 0);
+    sqlite3_finalize(original);
+
     /* Xác minh dữ liệu đã vào cả 4 bảng: rounds, answers, score_transfers, game_logs */
     sqlite3_stmt *stmt = NULL;
     rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM rounds WHERE match_id=1 AND round_id=1;", -1, &stmt, NULL);
@@ -312,12 +336,68 @@ static void test_round_history_transaction_rollback(void) {
     printf("[PASS] db_round_record_history_tx ROLLBACK passed.\n");
 }
 
+static void test_selection_question_bank(void) {
+    sqlite3 *db = NULL;
+    DbQuestion question;
+    unsigned mask;
+    assert(db_init(":memory:", &db) == DB_SUCCESS);
+    assert(db_question_next_selection(db, 0, &question, &mask) == DB_SELECTION_EXHAUSTED);
+    const char *sql = "INSERT INTO questions(content,options_json,correct_choice) VALUES "
+                      "('broken','{}','A'),"
+                      "('valid','{\"A\":\"one\",\"B\":\"two\"}','A');";
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    assert(db_question_next_selection(db, 0, &question, &mask) == DB_SELECTION_FOUND);
+    assert(question.question_id == 2 && mask == 3);
+    assert(db_question_next_selection(db, 2, &question, &mask) == DB_SELECTION_EXHAUSTED);
+    assert(sqlite3_exec(db, "DELETE FROM questions WHERE question_id=2", NULL, NULL, NULL) == SQLITE_OK);
+    assert(db_question_next_selection(db, 0, &question, &mask) == DB_SELECTION_INVALID_DATA);
+    assert(sqlite3_exec(db, "DROP TABLE questions", NULL, NULL, NULL) == SQLITE_OK);
+    assert(db_question_next_selection(db, 0, &question, &mask) == DB_SELECTION_QUERY_ERROR);
+    db_close(db);
+    puts("[PASS] P10 SQLite valid, exhausted, invalid data and query error.");
+}
+
+static void test_p13_final_transaction(void) {
+    sqlite3 *db = NULL;
+    int64_t uid, other;
+    assert(db_init(":memory:", &db) == DB_SUCCESS);
+    assert(db_user_create(db, "p13_alice", "hash", &uid) == DB_SUCCESS);
+    assert(db_user_create(db, "p13_other", "hash", &other) == DB_SUCCESS);
+    MatchContext match = {.match_id=77,.player_count=2,.winner_user_id=uid,
+                          .finish_reason="MAIN_CORRECT_LAST_SUB",.rounds_completed=1};
+    match.players[0].user_id = uid;
+    match.players[1].user_id = 99999;
+    MatchPlacement placements[2] = {{20,1},{0,0}};
+    assert(db_finish_match(db, &match, placements) != DB_SUCCESS);
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM matches", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt,0) == 0);
+    sqlite3_finalize(stmt);
+    match.players[1].user_id = other;
+    assert(db_finish_match(db, &match, placements) == DB_SUCCESS);
+    assert(db_finish_match(db, &match, placements) != DB_SUCCESS);
+    assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM match_placements", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt,0) == 2);
+    sqlite3_finalize(stmt);
+    char page[2048];
+    assert(db_read_page(db, DB_LEADERBOARD, uid, 0, 20, 0, page, sizeof(page)) == DB_SUCCESS);
+    assert(strstr(page, "\"total_points\":20") && strstr(page, "\"rank\":1"));
+    assert(db_read_page(db, DB_DETAIL_MY_RESULT, other, 77, 20, 0, page, sizeof(page)) == DB_SUCCESS);
+    assert(strstr(page, "\"bring_home\":0") && strstr(page, "\"rank\":null"));
+    assert(db_read_page(db, DB_DETAIL_SUMMARY, 99999, 77, 20, 0, page, sizeof(page)) == DB_ERR_NOTFOUND);
+    assert(db_read_page(db, DB_HISTORY, uid, 0, 51, 0, page, sizeof(page)) != DB_SUCCESS);
+    db_close(db);
+    puts("[PASS] P13 final result transaction, rollback and duplicate protection.");
+}
+
 int main(void) {
     printf("=== RUNNING DB INITIALIZATION & QUERY TESTS ===\n");
     test_db_init_and_close();
     test_user_operations();
     test_session_operations();
     test_question_operations();
+    test_selection_question_bank();
+    test_p13_final_transaction();
     test_round_history_transaction_commit();
     test_round_history_transaction_rollback();
     printf("=== ALL DB TESTS PASSED SUCCESSFULLY! ===\n");

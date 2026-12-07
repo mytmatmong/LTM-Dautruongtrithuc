@@ -121,7 +121,7 @@ static void test_malformed_json_and_error_handling(void)
 }
 
 /*
- * Test 3: Client gửi message vượt quá kích thước giới hạn (NET_MAX_MSG_LEN = 8192).
+ * Test 3: Client gửi message vượt quá kích thước giới hạn (NET_MAX_MSG_LEN).
  * Phải kích hoạt NET_STATUS_ERR_OVERFLOW, ngắt kết nối client vi phạm để bảo vệ tài nguyên.
  */
 static void test_oversized_message_protection(void)
@@ -153,8 +153,8 @@ static void test_oversized_message_protection(void)
     socket_t server_sock = accept(listen_fd, NULL, NULL);
     assert(server_sock != (socket_t)-1);
 
-    /* Tạo một payload không có '\n' dài 9000 bytes (> NET_MAX_MSG_LEN 8192 bytes) */
-    char big_buf[9000];
+    /* Fill the frame budget without a delimiter. */
+    char big_buf[NET_MAX_MSG_LEN + 1];
     memset(big_buf, 'A', sizeof(big_buf));
 
     /* Gửi liên tục */

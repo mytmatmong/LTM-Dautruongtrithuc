@@ -1,3 +1,4 @@
+#include "json_wire.h"
 #include "auth_msg.h"
 
 #include <ctype.h>
@@ -37,10 +38,37 @@ int json_extract_string(const char *json_str, const char *key, char *out_val, si
 }
 
 AuthMsgType parse_message_type(const char *json_str) {
-    char type_str[64];
-    if (json_extract_string(json_str, "type", type_str, sizeof(type_str)) != 0) {
-        return MSG_TYPE_UNKNOWN;
+    if (!json_str) return MSG_TYPE_UNKNOWN;
+    const unsigned char *p = (const unsigned char *)json_str;
+    char type_str[64] = {0};
+    bool found = false;
+    json_space(&p);
+    if (*p++ != '{') return MSG_TYPE_UNKNOWN;
+    json_space(&p);
+    while (*p != '}') {
+        const unsigned char *key = p;
+        if (!json_wire_string(&p)) return MSG_TYPE_UNKNOWN;
+        bool is_type = p-key == 6 && memcmp(key,"\"type\"",6) == 0;
+        json_space(&p);
+        if (*p++ != ':') return MSG_TYPE_UNKNOWN;
+        json_space(&p);
+        if (is_type) {
+            if (found) return MSG_TYPE_UNKNOWN;
+            const unsigned char *value = p;
+            if (!json_wire_string(&p) || p-value < 3 || p-value > (ptrdiff_t)sizeof(type_str)+1)
+                return MSG_TYPE_UNKNOWN;
+            memcpy(type_str,value+1,(size_t)(p-value-2));
+            found = true;
+        } else if (!json_wire_value(&p,0)) return MSG_TYPE_UNKNOWN;
+        json_space(&p);
+        if (*p == '}') break;
+        if (*p++ != ',') return MSG_TYPE_UNKNOWN;
+        json_space(&p);
+        if (*p == '}') return MSG_TYPE_UNKNOWN;
     }
+    ++p;
+    json_space(&p);
+    if (!found || *p) return MSG_TYPE_UNKNOWN;
 
     if (strcmp(type_str, "REGISTER") == 0) return MSG_TYPE_REGISTER;
     if (strcmp(type_str, "REGISTER_RESULT") == 0) return MSG_TYPE_REGISTER_RESULT;
@@ -48,6 +76,9 @@ AuthMsgType parse_message_type(const char *json_str) {
     if (strcmp(type_str, "LOGIN_RESULT") == 0) return MSG_TYPE_LOGIN_RESULT;
     if (strcmp(type_str, "LOGOUT") == 0) return MSG_TYPE_LOGOUT;
     if (strcmp(type_str, "JOIN_LOBBY") == 0) return MSG_TYPE_JOIN_LOBBY;
+    if (strcmp(type_str, "LEAVE_LOBBY") == 0) return MSG_TYPE_LEAVE_LOBBY;
+    if (strcmp(type_str, "SET_READY") == 0) return MSG_TYPE_SET_READY;
+    if (strcmp(type_str, "GET_LOBBY") == 0) return MSG_TYPE_GET_LOBBY;
     if (strcmp(type_str, "JOIN_LOBBY_RESULT") == 0) return MSG_TYPE_JOIN_LOBBY_RESULT;
     if (strcmp(type_str, "LOBBY_UPDATED") == 0) return MSG_TYPE_LOBBY_UPDATED;
     if (strcmp(type_str, "START_GAME") == 0) return MSG_TYPE_START_GAME;
@@ -58,6 +89,13 @@ AuthMsgType parse_message_type(const char *json_str) {
     if (strcmp(type_str, "SELECTION_ANSWER_RESULT") == 0) return MSG_TYPE_SELECTION_ANSWER_RESULT;
     if (strcmp(type_str, "ROLE_ASSIGNED") == 0) return MSG_TYPE_ROLE_ASSIGNED;
     if (strcmp(type_str, "ROUND_STARTED") == 0) return MSG_TYPE_ROUND_STARTED;
+    if (strcmp(type_str, "RECONNECT") == 0) return MSG_TYPE_RECONNECT;
+    if (strcmp(type_str, "GET_MATCH_STATE") == 0) return MSG_TYPE_GET_MATCH_STATE;
+    if (strcmp(type_str, "GET_MATCH_HISTORY") == 0) return MSG_TYPE_GET_MATCH_HISTORY;
+    if (strcmp(type_str, "GET_MATCH_DETAIL") == 0) return MSG_TYPE_GET_MATCH_DETAIL;
+    if (strcmp(type_str, "GET_LEADERBOARD") == 0) return MSG_TYPE_GET_LEADERBOARD;
+    if (strcmp(type_str, "CHAT_SEND") == 0) return MSG_TYPE_CHAT_SEND;
+    if (strcmp(type_str, "SKIP_REQUEST") == 0) return MSG_TYPE_SKIP_REQUEST;
     if (strcmp(type_str, "ANSWER_SUBMIT") == 0) return MSG_TYPE_ANSWER_SUBMIT;
     if (strcmp(type_str, "ANSWER_ACK") == 0) return MSG_TYPE_ANSWER_ACK;
     if (strcmp(type_str, "ROUND_RESULT") == 0) return MSG_TYPE_ROUND_RESULT;
@@ -75,9 +113,14 @@ int build_register_result(bool success, int64_t user_id, const char *username,
 
     int written = 0;
     if (success) {
+        char escaped_name[32 * 6 + 1];
+        if (!json_escape(username ? username : "", escaped_name, sizeof(escaped_name))) {
+            out_buf[0] = '\0';
+            return -1;
+        }
         written = snprintf(out_buf, out_size,
             "{\"type\":\"REGISTER_RESULT\",\"status\":\"ok\",\"payload\":{\"user_id\":%ld,\"username\":\"%s\"}}\n",
-            (long)user_id, username ? username : "");
+            (long)user_id, escaped_name);
     } else {
         written = snprintf(out_buf, out_size,
             "{\"type\":\"REGISTER_RESULT\",\"status\":\"error\",\"error_code\":\"%s\",\"payload\":{\"message\":\"%s\"}}\n",
@@ -94,9 +137,14 @@ int build_login_result(bool success, const char *session_id, int64_t user_id,
 
     int written = 0;
     if (success) {
+        char escaped_name[32 * 6 + 1];
+        if (!json_escape(username ? username : "", escaped_name, sizeof(escaped_name))) {
+            out_buf[0] = '\0';
+            return -1;
+        }
         written = snprintf(out_buf, out_size,
             "{\"type\":\"LOGIN_RESULT\",\"status\":\"ok\",\"session_id\":\"%s\",\"payload\":{\"user_id\":%ld,\"username\":\"%s\"}}\n",
-            session_id ? session_id : "", (long)user_id, username ? username : "");
+            session_id ? session_id : "", (long)user_id, escaped_name);
     } else {
         written = snprintf(out_buf, out_size,
             "{\"type\":\"LOGIN_RESULT\",\"status\":\"error\",\"error_code\":\"%s\",\"payload\":{\"message\":\"%s\"}}\n",

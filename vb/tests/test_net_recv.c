@@ -105,7 +105,7 @@ static void test_message_overflow(void)
     assert(rb.len == 0);
 
     /* Test trường hợp buffer tích lũy dữ liệu vượt quá NET_MAX_MSG_LEN mà không có '\n' */
-    rb.len = NET_MAX_MSG_LEN + 1;
+    rb.len = NET_MAX_MSG_LEN;
     memset(rb.buf, 'A', rb.len);
     status = net_extract_message(&rb, small_out, sizeof(small_out));
     assert(status == NET_STATUS_ERR_OVERFLOW);
@@ -190,6 +190,35 @@ static void test_loopback_stream_recv(void)
     printf("[PASS] End-to-end TCP loopback receiving & EOF passed.\n");
 }
 
+static void test_frame_boundaries(void)
+{
+    static NetRecvBuffer rb;
+    static char out[NET_MAX_MSG_LEN + 1];
+    const size_t sizes[] = {24, 8192, 12000, NET_MAX_MSG_LEN};
+    const char prefix[] = "{\"text\":\"";
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        size_t size = sizes[i];
+        memcpy(rb.buf, prefix, sizeof(prefix) - 1);
+        memset(rb.buf + sizeof(prefix) - 1, 'a', size - sizeof(prefix) - 2);
+        memcpy(rb.buf + size - 3, "\"}\n", 3);
+        rb.len = size - 1;
+        assert(net_extract_message(&rb, out, sizeof(out)) == NET_STATUS_MORE);
+        rb.len = size;
+        assert(net_extract_message(&rb, out, sizeof(out)) == NET_STATUS_OK);
+        assert(strlen(out) == size - 1 && rb.len == 0);
+    }
+    memset(rb.buf, 'x', sizeof(rb.buf));
+    rb.len = sizeof(rb.buf);
+    assert(net_extract_message(&rb, out, sizeof(out)) == NET_STATUS_ERR_OVERFLOW);
+    const char frames[] = "x\0y\n{}\n";
+    memcpy(rb.buf, frames, sizeof(frames) - 1);
+    rb.len = sizeof(frames) - 1;
+    assert(net_extract_message(&rb, out, sizeof(out)) == NET_STATUS_ERR_INVALID);
+    assert(net_extract_message(&rb, out, sizeof(out)) == NET_STATUS_OK);
+    assert(strcmp(out, "{}") == 0 && rb.len == 0);
+    puts("[PASS] JSON-line size boundaries, missing LF and embedded NUL.");
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -202,6 +231,7 @@ int main(void)
 
     test_extract_buffer_logic();
     test_message_overflow();
+    test_frame_boundaries();
     test_loopback_stream_recv();
 
 #ifdef _WIN32

@@ -104,6 +104,24 @@ static void test_loopback_send_receive(void)
     printf("[PASS] Loopback TCP 64KB net_send_all passed successfully.\n");
 }
 
+#ifndef _WIN32
+static void test_timed_send_backpressure(void)
+{
+    int pair[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    int small_buffer = 1024;
+    assert(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small_buffer,
+                      sizeof(small_buffer)) == 0);
+    static char frame[NET_MAX_MSG_LEN];
+    assert(net_send_all_timed(pair[0], frame, sizeof(frame), 25) ==
+           NET_STATUS_ERR_SOCKET);
+    CLOSE_SOCKET(pair[1]);
+    assert(net_send_all_timed(pair[0], frame, 1, 25) == NET_STATUS_ERR_SOCKET);
+    CLOSE_SOCKET(pair[0]);
+    puts("[PASS] Timed send bounds a slow peer and survives peer close.");
+}
+#endif
+
 int main(void)
 {
 #ifdef _WIN32
@@ -116,6 +134,9 @@ int main(void)
 
     test_invalid_parameters();
     test_loopback_send_receive();
+#ifndef _WIN32
+    test_timed_send_backpressure();
+#endif
 
 #ifdef _WIN32
     WSACleanup();

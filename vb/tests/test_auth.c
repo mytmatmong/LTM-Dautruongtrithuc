@@ -122,6 +122,16 @@ static void test_auth_flow_simulation(void) {
 int main(void) {
     printf("=== RUNNING AUTH & SESSION TESTS ===\n");
     test_crypto();
+    char tokens[32][38];
+    assert(auth_generate_session_token(NULL, 38) != 0);
+    assert(auth_generate_session_token(tokens[0], 37) != 0);
+    for (size_t i = 0; i < sizeof(tokens)/sizeof(tokens[0]); ++i) {
+        assert(auth_generate_session_token(tokens[i], sizeof(tokens[i])) == 0);
+        assert(strlen(tokens[i]) == 37 && strncmp(tokens[i],"sess_",5) == 0);
+        assert(strspn(tokens[i]+5,"0123456789abcdef") == 32);
+        for (size_t j = 0; j < i; ++j) assert(strcmp(tokens[i],tokens[j]) != 0);
+    }
+    puts("[PASS] OS session tokens, format and invalid output buffers.");
     test_msg_parsing();
     test_auth_flow_simulation();
     printf("=== ALL AUTH TESTS PASSED! ===\n");

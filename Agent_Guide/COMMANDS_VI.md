@@ -1,7 +1,8 @@
 # Bộ prompt ngắn theo giai đoạn
 
 ## Cách dùng
-- Gửi **một prompt mỗi lần** cho agent trong IDE.
+- Gửi **một prompt mỗi lần** cho agent trong IDE. Đọc [AGENTS.md ở gốc](../AGENTS.md), [luật V1.3](../docs/GAME_RULES.md) và [các quyết định còn mở](../docs/DECISIONS.md) trước khi dùng prompt gameplay.
+- P0–P5 là các checkpoint nền. Ưu tiên đối chiếu và kiểm thử module hiện có trong `vb/`.
 - Sau khi agent sửa code, chạy lệnh kiểm tra ở checkpoint.
 - Nếu thất bại, chưa chuyển bước; gửi lỗi thực tế cho agent.
 - Các prompt yêu cầu agent không làm vượt phạm vi và phải báo cáo lệnh đã chạy.
@@ -150,7 +151,7 @@ ss -ltn
 
 ### P5.1 — Thiết kế schema
 **Prompt**
-> Dựa trên báo cáo nhóm, đề xuất schema SQLite cho users và login_sessions trước. Chỉ trình bày bảng, khóa, ràng buộc và truy vấn cần thiết; chưa triển khai các bảng game.
+> Dựa trên báo cáo thiết kế V1.3, đề xuất schema SQLite cho users và login_sessions trước. Chỉ trình bày bảng, khóa, ràng buộc và truy vấn cần thiết; chưa triển khai các bảng game.
 
 ### P5.2 — Khởi tạo database
 **Prompt**
@@ -172,15 +173,15 @@ ss -ltn
 
 ### P6.1 — Mô hình dữ liệu trận
 **Prompt**
-> Dựa trên báo cáo, thiết kế cấu trúc dữ liệu trong RAM cho một trận: match id, danh sách người chơi, điểm, vai trò, trạng thái và lượt hiện tại. Đề xuất API và quy tắc bảo vệ trạng thái; chưa cài luật chấm điểm.
+> Dựa trên luật và báo cáo V1.3, rà soát cấu trúc dữ liệu trong RAM cho một trận: match id, danh sách người chơi, điểm, vai trò, trạng thái và lượt hiện tại. Đề xuất API và quy tắc bảo vệ trạng thái; chưa cài luật chấm điểm.
 
 ### P6.2 — Tham gia phòng chờ
 **Prompt**
-> Cài JOIN_LOBBY và LOBBY_UPDATED. Chặn người dùng chưa đăng nhập, người tham gia trùng và vượt quá 100 người. Khởi tạo 10 điểm khi trận bắt đầu theo đặc tả đã thống nhất; thêm test giới hạn.
+> Cài JOIN_LOBBY và LOBBY_UPDATED. Chặn người dùng chưa đăng nhập, người tham gia trùng và vượt quá 100 người. Cấp số ngẫu nhiên duy nhất từ 1–100, hiển thị Ready và khởi tạo 0 điểm khi trận bắt đầu. Thêm test giới hạn.
 
 ### P6.3 — Bắt đầu trận
 **Prompt**
-> Cài chuyển trạng thái lobby sang trận đấu và START_GAME/GAME_STARTED theo quyền điều khiển đã thống nhất. Không tự thêm giao diện quản trị; nếu chưa có quyết định ai được bắt đầu trận, hỏi trước.
+> Cài đếm ngược 10 giây từ lệnh bắt đầu hợp lệ, kiểm tra lại còn ít nhất 2 người và chốt danh sách khi trận bắt đầu. Áp dụng D04–D06. Chỉ chủ phòng được yêu cầu, phòng có 2–100 người, tất cả đã Ready và chưa có trận. Ghi các ca biến động trong đếm ngược chưa chốt vào DECISIONS.md.
 
 **Checkpoint P6:** quản lý được danh sách người chơi, giới hạn trận và trạng thái trận.
 
@@ -194,11 +195,11 @@ ss -ltn
 
 ### P7.2 — Chọn người chơi chính
 **Prompt**
-> Cài luồng câu hỏi chọn người chơi chính. Server ghi thời điểm nhận đáp án hợp lệ; nếu bằng nhau theo độ phân giải thời gian, dùng quy tắc tie-break xác định và tài liệu hóa. Không dựa vào đồng hồ client.
+> Cài cửa sổ chọn MAIN 15 giây. Dùng thứ tự server nhận đáp án hợp lệ. Phát câu khác nếu không ai đúng và xử lý trạng thái hết câu hỏi. Công bố MAIN trong 5 giây.
 
 ### P7.3 — Bộ đếm thời gian lượt
 **Prompt**
-> Cài thời hạn 30 giây cho người phụ và 60 giây cho người chính bằng cơ chế không busy-wait. Khi hết hạn, chốt lượt và từ chối đáp án đến muộn. Thêm test hết giờ và đáp án đúng hạn.
+> Cài thời hạn SUB 15 giây và MAIN 30 giây, bắt đầu đồng thời. Chốt khi hai phía đã hoàn tất hoặc hết hạn tương ứng, từ chối đáp án muộn và công bố kết quả trong 5 giây. Thêm test đúng hạn, hết giờ và hoàn tất sớm.
 
 ### P7.4 — Nhận đáp án
 **Prompt**
@@ -212,7 +213,7 @@ ss -ltn
 
 ### P8.1 — Chốt luật còn thiếu
 **Prompt**
-> Đối chiếu luật trong AGENTS.md với code hiện tại. Liệt kê những tình huống luật chưa được quyết định, đặc biệt nhánh bỏ qua và chia điểm dư. Không tự chọn luật; đưa ra câu hỏi ngắn để nhóm xác nhận.
+> Đối chiếu GAME_RULES.md với code hiện tại. Dùng công thức V1.3, chia nguyên và bỏ phần dư. Ghi các tình huống còn mở vào DECISIONS.md để người dùng quyết định.
 
 ### P8.2 — Tách bộ xử lý kết quả
 **Prompt**
@@ -224,11 +225,11 @@ ss -ltn
 
 ### P8.4 — Bỏ qua
 **Prompt**
-> Chỉ cài SKIP_REQUEST/SKIP_RESULT sau khi luật bỏ qua đã được nhóm xác nhận. Kiểm tra giới hạn 2 lần và các tình huống biên đã chốt. Nếu còn điểm chưa thống nhất, dừng tại đó và liệt kê câu hỏi.
+> Triển khai một quyền bỏ qua cho mỗi MAIN theo §9. Chặn bỏ qua sau khi đã xác nhận đáp án và chặn gửi đáp án sau khi xác nhận bỏ qua. Kiểm thử trường hợp còn và hết SUB đúng.
 
 ### P8.5 — Kết thúc trận
 **Prompt**
-> Cài điều kiện kết thúc trận, GAME_FINISHED và kết quả cuối cùng theo luật đã duyệt. Thêm test có người thắng và không có người thắng.
+> Cài chu kỳ 20 lượt theo từng MAIN, các lý do kết thúc, điểm mang về và BXH theo V1.3. Test có/không có người thắng, điểm và đồng hạng khi hết câu hỏi hợp lệ theo D01/D02. Tách lỗi DB khỏi hết câu hỏi, lưu kết quả và kiểm tra BXH tổng D03 qua khởi động lại.
 
 **Checkpoint P8:** các nhánh luật được kiểm thử độc lập, bao gồm trường hợp biên đã thống nhất.
 
@@ -272,7 +273,7 @@ ss -ltn
 
 ### P10.5 — Đánh giá cuối
 **Prompt**
-> Đối chiếu code với mọi yêu cầu bắt buộc trong PDF đề bài và báo cáo nhóm. Tạo bảng PASS/FAIL/NOT TESTED, kèm lệnh hoặc log bằng chứng. Không đánh dấu PASS nếu chưa kiểm chứng.
+> Đối chiếu code với mọi yêu cầu bắt buộc trong PDF đề bài, luật V1.3 và báo cáo V1.3. Tạo bảng PASS/FAIL/NOT TESTED, kèm lệnh hoặc log bằng chứng. Không đánh dấu PASS nếu chưa kiểm chứng.
 
 **Checkpoint P10:** có source, Makefile, tài liệu giao thức, script tải và bằng chứng kiểm thử.
 

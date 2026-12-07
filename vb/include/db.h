@@ -2,6 +2,7 @@
 #define DB_H
 
 #include <sqlite3.h>
+#include "match.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -141,6 +142,16 @@ int db_question_get_by_id(sqlite3 *db, int64_t question_id, DbQuestion *out_q);
  */
 int db_question_get_random(sqlite3 *db, DbQuestion *out_q);
 
+typedef enum {
+    DB_SELECTION_FOUND,
+    DB_SELECTION_EXHAUSTED,
+    DB_SELECTION_QUERY_ERROR,
+    DB_SELECTION_INVALID_DATA
+} DbSelectionQuestionResult;
+
+DbSelectionQuestionResult db_question_next_selection(
+    sqlite3 *db, int64_t after_id, DbQuestion *question, unsigned *option_mask);
+
 /**
  * Đóng gói dữ liệu câu hỏi thành chuỗi JSON an toàn gửi cho Client:
  * BẢO ĐẢM TUYỆT ĐỐI KHÔNG CHỨA `correct_choice`!
@@ -217,5 +228,21 @@ typedef struct {
  * @return DB_SUCCESS (0) nếu commit thành công; mã âm nếu lỗi và đã rollback.
  */
 int db_round_record_history_tx(sqlite3 *db, const DbRoundHistoryTx *tx);
+
+int db_finish_match(sqlite3 *db, const MatchContext *match, const MatchPlacement *placements);
+
+typedef enum {
+    DB_HISTORY, DB_LEADERBOARD, DB_DETAIL_SUMMARY, DB_DETAIL_MY_RESULT,
+    DB_DETAIL_PLAYERS, DB_DETAIL_ROUNDS
+} DbReadKind;
+
+#define DB_SCHEMA_VERSION 2
+#define DB_PAGE_LIMIT 50
+#define DB_PAGE_OFFSET_MAX 1000000
+
+int db_read_page(sqlite3 *db, DbReadKind kind, int64_t uid, int64_t match_id,
+                 int limit, int offset, char *out, size_t cap);
+int db_start_match(sqlite3 *db, const MatchContext *match);
+int db_match_event(sqlite3 *db, int64_t match_id, const char *kind, const char *payload);
 
 #endif /* DB_H */

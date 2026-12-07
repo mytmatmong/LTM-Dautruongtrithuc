@@ -13,8 +13,9 @@
     typedef int socket_t;
 #endif
 
-#define NET_MAX_MSG_LEN   8192    /* Kích thước tối đa cho 1 thông điệp JSON (8KB) */
-#define NET_BUF_CAPACITY  16384   /* Kích thước buffer tích lũy (16KB) */
+/* Limit includes LF, excludes the local NUL terminator. */
+#define NET_MAX_MSG_LEN 65536
+#define NET_BUF_CAPACITY NET_MAX_MSG_LEN
 
 typedef enum {
     NET_STATUS_OK           =  0, /* Thao tác thành công, trả về 1 message hoàn chỉnh hoặc gửi đủ */
@@ -50,6 +51,8 @@ void net_recv_buffer_init(NetRecvBuffer *rb);
  *         NET_STATUS_ERR_INVALID nếu buf NULL hoặc socket không hợp lệ
  */
 NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes);
+NetStatus net_send_all_timed(socket_t sockfd, const void *buf, size_t total_bytes,
+                             int timeout_ms);
 
 /**
  * Đọc thêm dữ liệu từ socket vào NetRecvBuffer (gọi recv).

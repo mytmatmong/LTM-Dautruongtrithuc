@@ -6,13 +6,17 @@
 #include <time.h>
 
 #define MAX_MATCH_PLAYERS 100 /* Tối đa 100 người chơi */
-#define INITIAL_SCORE_UNITS                                                    \
-  1000 /* 10 điểm = 1000 đơn vị (100 units = 1 điểm) */
+#define INITIAL_SCORE_UNITS 0 /* Whole points; field name retained for compatibility. */
 #define USERNAME_MAX_LEN 32
+#define LOBBY_COUNTDOWN_MS 10000ULL
+#define MAIN_SELECTION_NS 15000000000ULL
+#define MAIN_ANNOUNCEMENT_NS 5000000000ULL
 #define SESSION_TOKEN_LEN 64
 
-#define TIMEOUT_SUB_SECONDS 30  /* Thời hạn 30 giây cho người phụ */
-#define TIMEOUT_MAIN_SECONDS 60 /* Thời hạn 60 giây cho người chính */
+#define TIMEOUT_SUB_SECONDS 15
+#define TIMEOUT_MAIN_SECONDS 30
+#define SECOND_NS UINT64_C(1000000000)
+#define ROUND_RESULT_NS (5 * SECOND_NS)
 
 /* Vai trò người chơi trong trận */
 typedef enum {
@@ -36,7 +40,15 @@ typedef enum {
   MATCH_STATE_SELECTING_MAIN,
   MATCH_STATE_ROUND_ACTIVE,
   MATCH_STATE_ROUND_EVALUATING,
-  MATCH_STATE_ENDED
+  MATCH_STATE_ENDED,
+  MATCH_STATE_COUNTDOWN,
+  MATCH_STATE_ANNOUNCING_MAIN,
+  MATCH_STATE_STARTING_ROUND,
+  MATCH_STATE_ROUND_ANNOUNCING,
+  MATCH_STATE_ROUND_HANDOFF,
+  MATCH_STATE_ROUND_ERROR,
+  MATCH_STATE_ANNOUNCING_SUCCESSOR,
+  MATCH_STATE_FINISHING
 } MatchState;
 
 /* Thông tin người chơi trong RAM */
@@ -44,11 +56,15 @@ typedef struct {
   int64_t user_id;
   char username[USERNAME_MAX_LEN + 1];
   char session_token[SESSION_TOKEN_LEN + 1];
-  int socket_fd;
+  int socket_fd; /* Server routing ID, not an OS descriptor. */
+  bool ready;
+  int player_number;
   PlayerRole role;
   PlayerStatus status;
-  int32_t score_units; /* Khởi tạo 1000 (tức 10 điểm) khi vào trận */
-  int skip_count;      /* <= 2 */
+  int32_t score_units; /* Whole points */
+  int skip_count;      /* Remaining skip rights: 0 or 1. */
+  int eliminated_round;
+  uint64_t chat_last_ns;
   time_t joined_at;
 } MatchPlayer;
 
@@ -58,6 +74,7 @@ typedef struct {
   char choice[8];
   uint64_t server_time_ns; /* Thời điểm nhận đáp án hợp lệ do Server ghi nhận
                               (nanoseconds) */
+  uint64_t reception_sequence;
   bool is_correct; /* Đối chiếu đáp án đúng trên Server */
   bool answered;   /* Đã gửi đáp án trong lượt này chưa */
 } SelectionAnswerRecord;
@@ -68,14 +85,27 @@ typedef struct {
   MatchState state;
   MatchPlayer players[MAX_MATCH_PLAYERS];
   int player_count;
+  int64_t host_user_id;
+  bool host_policy_pending;
+  uint32_t number_rng;
+  uint64_t countdown_id;
+  uint64_t countdown_deadline_ms;
+  bool countdown_invalidated;
   int current_round;
+  int rounds_completed;
+  int cycle_completed;
+  const char *finish_reason;
   int64_t main_user_id;
   int64_t winner_user_id;
-  time_t round_started_at;
-  time_t round_deadline;
+  uint64_t round_started_at;
 
   /* Dữ liệu lượt chọn người chơi chính (P7.2) */
   int64_t selection_question_id;
+  uint64_t selection_attempt;
+  uint64_t selection_started_ns;
+  uint64_t selection_deadline_ns;
+  uint64_t announcement_deadline_ns;
+  unsigned selection_option_mask;
   char selection_correct_choice[8]; /* Chỉ Server nắm giữ */
   SelectionAnswerRecord selection_answers[MAX_MATCH_PLAYERS];
   int selection_answer_count;
@@ -83,8 +113,15 @@ typedef struct {
   /* Dữ liệu lượt thi đấu chính thức (P7.3, P7.4) */
   int64_t round_question_id;
   char round_correct_choice[8]; /* Chỉ Server nắm giữ */
-  time_t sub_deadline;          /* Hạn chót cho người phụ (now + 30s) */
-  time_t main_deadline;         /* Hạn chót cho người chính (now + 60s) */
+  uint64_t sub_deadline;
+  uint64_t main_deadline;
+  uint64_t result_deadline;
+  unsigned round_option_mask;
+  bool round_skipped;
+  int64_t pending_main_id;
+  int64_t pending_winner_id;
+  bool pending_end;
+  uint64_t main_generation;
   SelectionAnswerRecord round_answers[MAX_MATCH_PLAYERS];
   int round_answer_count;
   bool round_closed;    /* Đã chốt nhận đáp án lượt thi hay chưa */
@@ -108,6 +145,8 @@ typedef enum {
   START_GAME_ERR_NOT_IN_LOBBY,       /* Người gửi không ở trong phòng chờ */
   START_GAME_ERR_NOT_ENOUGH_PLAYERS, /* Chưa đủ người chơi tối thiểu (ít nhất 2)
                                       */
+  START_GAME_ERR_NOT_READY,
+  START_GAME_ERR_HOST_PENDING,
   START_GAME_ERR_INVALID_STATE       /* Phòng không ở trạng thái LOBBY */
 } StartGameResult;
 
@@ -123,11 +162,28 @@ JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
  * SELECTING_MAIN */
 StartGameResult match_start_game(MatchContext *ctx, int64_t requester_user_id);
 
+typedef enum {
+  LOBBY_CHANGE_OK,
+  LOBBY_CHANGE_NOT_MEMBER,
+  LOBBY_CHANGE_INVALID_STATE,
+  LOBBY_CHANGE_HOST_PENDING
+} LobbyChangeResult;
+
+const char *match_lobby_phase(const MatchContext *ctx);
+const MatchPlayer *match_lobby_member(const MatchContext *ctx, int64_t user_id,
+                                     int route, const char *token);
+LobbyChangeResult match_set_ready(MatchContext *ctx, int64_t user_id,
+                                 bool ready, bool *changed);
+LobbyChangeResult match_leave_lobby(MatchContext *ctx, int64_t user_id);
+StartGameResult match_begin_countdown(MatchContext *ctx, int64_t user_id,
+                                      uint64_t now_ms);
+StartGameResult match_finish_countdown(MatchContext *ctx, uint64_t id,
+                                       uint64_t now_ms);
+
 /* Xóa người chơi khỏi lobby khi thoát/ngắt kết nối */
 bool match_remove_player(MatchContext *ctx, int64_t user_id);
 
-/* Khởi tạo điểm cho toàn bộ người chơi khi trận bắt đầu (mỗi người 10 điểm =
- * 1000 units) */
+/* Khởi tạo 0 điểm cho toàn bộ người chơi khi trận bắt đầu. */
 void match_start_initialize_scores(MatchContext *ctx);
 
 /* Tạo thông điệp JSON LOBBY_UPDATED broadcast tới mọi client trong phòng */
@@ -153,6 +209,9 @@ typedef enum {
   SELECTION_ANS_ERR_NOT_IN_MATCH,
   SELECTION_ANS_ERR_ALREADY_SUBMITTED,
   SELECTION_ANS_ERR_TIMEOUT,
+  SELECTION_ANS_ERR_WRONG_MATCH,
+  SELECTION_ANS_ERR_STALE_SELECTION,
+  SELECTION_ANS_ERR_WRONG_QUESTION,
   SELECTION_ANS_ERR_INVALID_CHOICE
 } SelectionAnswerResult;
 
@@ -160,30 +219,17 @@ typedef enum {
  * Thiết lập câu hỏi chọn người chơi chính (lấy từ SQLite) và mở lượt.
  * @param correct_choice Đáp án đúng (server giữ).
  */
-void match_setup_selection_question(MatchContext *ctx, int64_t question_id,
-                                    const char *correct_choice,
-                                    int timeout_seconds);
-
-/**
- * Ghi nhận đáp án câu hỏi chọn người chơi chính.
- * Ghi nhận thời điểm server_time_ns độc lập với client.
- */
+bool match_setup_selection_question(MatchContext *ctx, int64_t question_id,
+                                    char correct_choice, unsigned option_mask,
+                                    uint64_t now_ns);
 SelectionAnswerResult match_submit_selection_answer(MatchContext *ctx,
-                                                    int64_t user_id,
-                                                    const char *choice,
-                                                    uint64_t server_time_ns);
+    int64_t user_id, uint64_t match_id, uint64_t attempt, uint64_t question_id,
+    const char *choice, uint64_t arrival_ns, uint64_t sequence);
 
-/**
- * Quyết định người chơi chính dựa trên danh sách câu trả lời đúng đến sớm nhất
- * (server_time_ns). Nếu thời gian bằng nhau (tie), áp dụng tie-break rule:
- * user_id nhỏ hơn ưu tiên trước. Nếu không ai trả lời đúng, tie-break chọn
- * người trả lời đầu tiên (hoặc host). Sau khi chọn xong, phân vai:
- * - Người được chọn: ROLE_MAIN
- * - Các người chơi còn lại: ROLE_SUB
- * Trạng thái chuyển sang MATCH_STATE_ROUND_ACTIVE.
- * @return user_id của người chơi chính được chọn.
- */
-int64_t match_evaluate_selection(MatchContext *ctx);
+/* A positive ID identifies MAIN, 0 means no correct answer, -1 means the
+ * attempt is not eligible to close. */
+int64_t match_evaluate_selection(MatchContext *ctx, uint64_t attempt, uint64_t now_ns);
+bool match_finish_announcement(MatchContext *ctx, uint64_t attempt, uint64_t now_ns);
 
 /* Tạo thông điệp SELECTION_QUESTION gửi tới client (tuyệt đối không chứa
  * correct_choice) */
@@ -203,26 +249,13 @@ int match_build_role_assigned(const MatchContext *ctx, char *out_buf,
 /* Lấy thời gian đồng hồ máy chủ độ phân giải nano giây */
 uint64_t match_get_server_time_ns(void);
 
-/**
- * Thiết lập lượt thi đấu chính thức (P7.3):
- * - Đặt round_question_id và lưu round_correct_choice bí mật trên Server.
- * - sub_deadline = round_started_at + TIMEOUT_SUB_SECONDS (30s)
- * - main_deadline = round_started_at + TIMEOUT_MAIN_SECONDS (60s)
- * - round_deadline = main_deadline
- * - round_closed = false
- */
+/* Open both monotonic answer windows and retain the correct choice privately. */
 void match_setup_round_question(MatchContext *ctx, int64_t question_id,
                                 const char *correct_choice);
 
-/**
- * Kiểm tra xem người chơi đã hết hạn nộp đáp án hay chưa theo vai trò (P7.3):
- * - ROLE_SUB: hạn chót là sub_deadline (30 giây)
- * - ROLE_MAIN: hạn chót là main_deadline (60 giây)
- * @param current_server_time Thời gian máy chủ hiện tại
- * @return true nếu đã quá hạn nộp, false nếu còn trong hạn
- */
+/* Both role-specific windows exclude the end instant. */
 bool match_is_player_timed_out(const MatchContext *ctx, int64_t user_id,
-                               time_t current_server_time);
+                               uint64_t received_ns);
 
 /**
  * Chốt lượt thi đấu (P7.3):
@@ -231,6 +264,7 @@ bool match_is_player_timed_out(const MatchContext *ctx, int64_t user_id,
  * bị từ chối.
  */
 void match_close_round(MatchContext *ctx);
+bool match_try_close_round(MatchContext *ctx, int round_id, uint64_t now_ns);
 
 /* Mã kết quả khi submit ANSWER_SUBMIT (P7.4) */
 typedef enum {
@@ -242,6 +276,7 @@ typedef enum {
   ANSWER_ACK_ERR_INVALID_STATE,
   ANSWER_ACK_ERR_ALREADY_SUBMITTED,
   ANSWER_ACK_ERR_TIMEOUT,
+  ANSWER_ACK_ERR_SKIP_USED,
   ANSWER_ACK_ERR_INVALID_CHOICE
 } AnswerSubmitResult;
 
@@ -253,20 +288,26 @@ typedef enum {
  * - round_id khớp với lượt thi hiện tại
  * - Vai trò người chơi (ROLE_MAIN hoặc ROLE_SUB)
  * - Trạng thái trận (ROUND_ACTIVE) và round_closed == false
- * - Hạn giờ (timeout theo vai trò: SUB 30s, MAIN 60s)
+ * - Hạn giờ theo vai trò (SUB 15 giây, MAIN 30 giây), tính tại lúc nhận frame
  * - Định dạng lựa chọn (A, B, C, D)
  * - Đảm bảo chỉ nhận tối đa MỘT đáp án hợp lệ mỗi người mỗi lượt (chặn nộp
  * lại).
  */
 AnswerSubmitResult match_submit_round_answer_validated(
     MatchContext *ctx, int64_t user_id, int64_t match_id, int round_id,
-    const char *choice, time_t current_server_time, uint64_t server_time_ns);
+    const char *choice, uint64_t received_ns, uint64_t reception_sequence);
 
 /* Tạo thông điệp phản hồi ANSWER_ACK gửi lại cho client */
+AnswerSubmitResult match_submit_skip(MatchContext *ctx, int64_t uid,
+    int64_t match_id, int round_id, uint64_t received_ns);
+bool match_finish_round_announcement(MatchContext *ctx, int round_id, uint64_t now_ns);
+bool match_finish_successor_announcement(MatchContext *ctx, uint64_t generation, uint64_t now_ns);
 int match_build_answer_ack(AnswerSubmitResult res, int round_id, char *out_buf,
                            size_t out_size);
 
 /* Tạo thông điệp broadcast ROUND_STARTED tới các client khi bắt đầu lượt mới */
+int match_build_skip_result(AnswerSubmitResult res, int round_id, char *out_buf, size_t out_size);
+
 int match_build_round_started(const MatchContext *ctx, int round_id,
                               const char *content, const char *options_json,
                               int timeout_seconds, char *out_buf,
@@ -287,6 +328,8 @@ typedef enum {
 /* Kết quả cập nhật của từng người chơi sau một lượt */
 typedef struct {
   int64_t user_id;
+  bool timed_out;
+  int skip_remaining;
   int32_t old_score_units;
   int32_t score_delta_units; /* Thay đổi điểm (+ / -) */
   int32_t new_score_units;   /* Điểm sau khi áp dụng */
@@ -300,37 +343,25 @@ typedef struct {
 typedef struct {
   RoundOutcomeType outcome;
   int round_id;
+  int cycle_round;
+  uint64_t main_generation;
+  int64_t match_id, question_id;
+  int64_t pool;
+  int discarded, sub_correct, sub_wrong;
+  bool main_timeout;
+  bool pending_end;
+  char correct_choice;
   int64_t old_main_id;
   int64_t new_main_id;       /* Người chính cho lượt tiếp theo (nếu chuyển vai) */
   int64_t winner_user_id;    /* Người thắng trận (-1 nếu chưa có hoặc không có) */
-  MatchState new_match_state;/* ROUND_ACTIVE nếu tiếp tục, ENDED nếu kết thúc */
+  MatchState new_match_state; /* Round result announcement after applying points. */
 
   /* Danh sách biến động điểm và trạng thái của từng người chơi */
   PlayerRoundDelta player_deltas[MAX_MATCH_PLAYERS];
   int delta_count;
 } RoundEvaluationResult;
 
-/**
- * Hàm đánh giá kết quả một lượt thi đấu độc lập hoàn toàn với socket (P8.2).
- * Chỉ nhận trạng thái người chơi và danh sách đáp án đã chốt trong ctx.
- * Không thực hiện I/O mạng hay ghi DB trực tiếp.
- *
- * Nhánh luật đã được xác nhận (AGENTS.md mục 4):
- * 1. Người chính ĐÚNG:
- *    - Nhận tổng điểm của các người phụ trả lời sai (hoặc không trả lời/hết hạn).
- *    - Toàn bộ người phụ sai bị loại (ELIMINATED).
- *    - Người phụ đúng giữ nguyên điểm và tiếp tục.
- *    - Nếu không còn người phụ nào đúng (toàn bộ phụ đều sai) -> Người chính THẮNG (winner = main_user_id, MATCH_STATE_ENDED).
- * 2. Người chính SAI (hoặc không trả lời/hết hạn):
- *    - Người chính bị loại (ELIMINATED).
- *    - Điểm của người chính được chia đều cho các người phụ còn sống trong trận.
- *    - Người phụ có đáp án đúng gửi đến server sớm nhất (server_time_ns) được thăng hạng làm tân người chính (ROLE_MAIN).
- *    - Nếu toàn bộ người phụ đều sai -> Trận kết thúc không có người thắng (winner = -1, MATCH_STATE_ENDED).
- *
- * @param ctx Con trỏ MatchContext chứa danh sách players và round_answers đã chốt.
- * @param out_eval Con trỏ nhận kết quả đánh giá chi tiết.
- * @return 0 nếu thành công, mã âm nếu lỗi tham số hoặc trạng thái không hợp lệ.
- */
+/* Compute a complete scoring snapshot without mutating the match. */
 int match_evaluate_round_pure(const MatchContext *ctx, RoundEvaluationResult *out_eval);
 
 /**
@@ -343,11 +374,11 @@ int match_apply_evaluation(MatchContext *ctx, const RoundEvaluationResult *eval)
  * Đánh giá và cập nhật kết quả lượt thi có bảo vệ nguyên tử (P8.3):
  * - Kiểm tra round_closed == true và round_evaluated == false.
  * - Bảo đảm mỗi lượt CHỈ ĐƯỢC CHẤM MỘT LẦN (tránh race condition / double evaluation).
- * - Kiểm tra toàn vẹn điểm trước và sau tính toán: bảo đảm không thất thoát điểm
- *   (tổng điểm sau đánh giá luôn bằng tổng điểm trước đánh giá).
+ * - Kiểm tra miền giá trị của điểm trước khi áp dụng.
  * - Nếu phát hiện bất kỳ lỗi hoặc vi phạm toàn vẹn, hoàn tác và giữ nguyên trạng thái cũ,
  *   tuyệt đối không cập nhật điểm một phần.
  * - Đánh dấu round_evaluated = true khi hoàn tất thành công.
+ * Server dùng hai bước tính và áp dụng riêng để ghi SQLite trước.
  *
  * @param ctx Con trỏ MatchContext.
  * @param out_eval (Tùy chọn) Con trỏ nhận kết quả đánh giá (có thể NULL nếu không cần).
@@ -443,6 +474,13 @@ bool match_is_game_finished(const MatchContext *ctx, MatchEndReason *out_reason)
  * @param out_size Kích thước buffer.
  * @return Số byte đã ghi, hoặc âm nếu lỗi buffer.
  */
+typedef struct {
+  int32_t bring_home;
+  int rank;
+} MatchPlacement;
+
+const char *match_terminal_reason(const MatchContext *ctx);
+void match_final_placements(const MatchContext *ctx, MatchPlacement *placements);
 int match_build_game_finished(const MatchContext *ctx, char *out_buf, size_t out_size);
 
 #endif /* MATCH_H */

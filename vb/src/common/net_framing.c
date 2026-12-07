@@ -1,13 +1,19 @@
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "net_framing.h"
 
 #include <string.h>
 #include <limits.h>
+#include <stdbool.h>
 
 #ifdef _WIN32
     #include <winsock2.h>
     #include <ws2tcpip.h>
 #else
     #include <errno.h>
+    #include <poll.h>
+    #include <time.h>
     #include <sys/types.h>
     #include <sys/socket.h>
 #endif
@@ -20,7 +26,7 @@ void net_recv_buffer_init(NetRecvBuffer *rb)
     }
 }
 
-NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes)
+static NetStatus send_all(socket_t sockfd, const void *buf, size_t total_bytes, int timeout_ms)
 {
     if (buf == NULL) {
         return NET_STATUS_ERR_INVALID;
@@ -36,6 +42,20 @@ NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes)
     }
 #endif
 
+#ifndef _WIN32
+    struct timespec now;
+    long long deadline = 0;
+    if (timeout_ms > 0) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return NET_STATUS_ERR_SOCKET;
+        deadline = now.tv_sec * 1000LL + now.tv_nsec / 1000000 + timeout_ms;
+    }
+#else
+    if (timeout_ms > 0) {
+        DWORD timeout = (DWORD)timeout_ms;
+        if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout,
+                       sizeof(timeout)) != 0) return NET_STATUS_ERR_SOCKET;
+    }
+#endif
     const char *ptr = (const char *)buf;
     size_t total_sent = 0;
 
@@ -57,10 +77,21 @@ NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes)
         #ifndef MSG_NOSIGNAL
             #define MSG_NOSIGNAL 0
         #endif
-        ssize_t bytes = send(sockfd, ptr + total_sent, bytes_left, MSG_NOSIGNAL);
+        if (timeout_ms > 0) {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return NET_STATUS_ERR_SOCKET;
+            long long remaining = deadline - now.tv_sec * 1000LL - now.tv_nsec / 1000000;
+            if (remaining <= 0) return NET_STATUS_ERR_SOCKET;
+            struct pollfd target = {sockfd, POLLOUT, 0};
+            int ready = poll(&target, 1, (int)remaining);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) return NET_STATUS_ERR_SOCKET;
+        }
+        ssize_t bytes = send(sockfd, ptr + total_sent, bytes_left,
+                             MSG_NOSIGNAL | (timeout_ms > 0 ? MSG_DONTWAIT : 0));
 
         if (bytes < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || (timeout_ms > 0 &&
+                (errno == EAGAIN || errno == EWOULDBLOCK))) {
                 continue;
             }
             return NET_STATUS_ERR_SOCKET;
@@ -75,6 +106,18 @@ NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes)
     }
 
     return NET_STATUS_OK;
+}
+
+NetStatus net_send_all(socket_t sockfd, const void *buf, size_t total_bytes)
+{
+    return send_all(sockfd, buf, total_bytes, 0);
+}
+
+NetStatus net_send_all_timed(socket_t sockfd, const void *buf, size_t total_bytes,
+                             int timeout_ms)
+{
+    if (timeout_ms <= 0) return NET_STATUS_ERR_INVALID;
+    return send_all(sockfd, buf, total_bytes, timeout_ms);
 }
 
 NetStatus net_read_to_buffer(socket_t sockfd, NetRecvBuffer *rb)
@@ -161,7 +204,7 @@ NetStatus net_extract_message(NetRecvBuffer *rb, char *out_msg, size_t out_cap)
         return NET_STATUS_ERR_OVERFLOW;
     }
 
-    /* Sao chép chuỗi ra out_msg */
+    bool contains_nul = memchr(rb->buf, 0, line_len) != NULL;
     memcpy(out_msg, rb->buf, line_len);
 
     /* Loại bỏ '\r' nếu có (hỗ trợ cả kết thúc dòng Windows "\r\n") */
@@ -179,7 +222,7 @@ NetStatus net_extract_message(NetRecvBuffer *rb, char *out_msg, size_t out_cap)
     }
     rb->len = remaining;
 
-    return NET_STATUS_OK;
+    return contains_nul ? NET_STATUS_ERR_INVALID : NET_STATUS_OK;
 }
 
 NetStatus net_recv_message(socket_t sockfd, NetRecvBuffer *rb, char *out_msg, size_t out_cap)
@@ -205,7 +248,7 @@ NetStatus net_recv_message(socket_t sockfd, NetRecvBuffer *rb, char *out_msg, si
                không tạo thành JSON-line hợp lệ */
             return NET_STATUS_EOF;
         }
-        if (read_status == NET_STATUS_ERR_SOCKET || read_status == NET_STATUS_ERR_OVERFLOW) {
+        if (read_status < 0) {
             return read_status;
         }
         /* Nếu NET_STATUS_OK hoặc NET_STATUS_MORE (EINTR), lặp tiếp */

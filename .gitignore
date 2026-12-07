@@ -1,5 +1,6 @@
 # Binaries & build artifacts
 bin/
+build/
 *.exe
 *.o
 *.out
@@ -8,9 +9,19 @@ bin/
 # Database & runtime files
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+runtime/*.sqlite
+runtime/*.sqlite3
 *.log
 
-# Temp directory created accidentally
+# Temporary directories
 -p/
 
 # OS / Editor files
@@ -19,3 +30,37 @@ bin/
 *.swp
 *~
 Thumbs.db
+.DS_Store
+
+# Node.js and Vite
+node_modules/
+dist/
+.vite/
+coverage/
+*.tsbuildinfo
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Playwright
+playwright-report/
+playwright/.cache/
+**/playwright/.auth/
+test-results/
+
+# SSH private keys
+id_rsa
+id_ed25519
+*.pem
+
+# Local AI skills
+.agents/

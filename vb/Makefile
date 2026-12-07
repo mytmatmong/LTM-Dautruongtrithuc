@@ -4,7 +4,7 @@ BIN_DIR = bin
 
 # Thư viện socket, sqlite3 và crypt
 ifeq ($(OS),Windows_NT)
-    LDLIBS += -lws2_32 -lsqlite3
+    LDLIBS += -lws2_32 -lsqlite3 -lbcrypt
 else
     LDLIBS += -pthread -lsqlite3 -lcrypt
 endif
@@ -50,13 +50,13 @@ test: $(BIN_DIR) $(TEST_COMMON_SRCS) $(TEST_NET_SEND_SRCS) $(TEST_NET_RECV_SRCS)
 	$(CC) $(CFLAGS) $(TEST_AUTH_SRCS) -o $(TEST_AUTH_BIN) $(LDLIBS)
 	$(CC) $(CFLAGS) $(TEST_LOBBY_SRCS) -o $(TEST_LOBBY_BIN) $(LDLIBS)
 	$(CC) $(CFLAGS) $(TEST_NET_ERROR_SRCS) -o $(TEST_NET_ERROR_BIN) $(LDLIBS)
-	-$(TEST_COMMON_BIN)
-	-$(TEST_NET_SEND_BIN)
-	-$(TEST_NET_RECV_BIN)
-	-$(TEST_DB_BIN)
-	-$(TEST_AUTH_BIN)
-	-$(TEST_LOBBY_BIN)
-	-$(TEST_NET_ERROR_BIN)
+	$(TEST_COMMON_BIN)
+	$(TEST_NET_SEND_BIN)
+	$(TEST_NET_RECV_BIN)
+	$(TEST_DB_BIN)
+	$(TEST_AUTH_BIN)
+	$(TEST_LOBBY_BIN)
+	$(TEST_NET_ERROR_BIN)
 
 clean:
 	rm -rf $(BIN_DIR)

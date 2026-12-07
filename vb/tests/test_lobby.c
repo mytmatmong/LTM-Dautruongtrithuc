@@ -1,3 +1,6 @@
+#include "json_wire.h"
+#include "net_framing.h"
+#include <limits.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +81,7 @@ static void test_score_initialization(void) {
   match_start_initialize_scores(&ctx);
 
   for (int i = 0; i < 5; i++) {
-    assert(ctx.players[i].score_units == 1000); /* 1000 đơn vị = 10 điểm */
+    assert(ctx.players[i].score_units == 0);
     assert(ctx.players[i].status == PLAYER_STATUS_ACTIVE);
   }
 
@@ -146,8 +149,8 @@ static void test_start_game(void) {
   StartGameResult res_ok = match_start_game(&ctx, 10);
   assert(res_ok == START_GAME_OK);
   assert(ctx.state == MATCH_STATE_SELECTING_MAIN);
-  assert(ctx.players[0].score_units == 1000); /* 10 điểm */
-  assert(ctx.players[1].score_units == 1000); /* 10 điểm */
+  assert(ctx.players[0].score_units == 0);
+  assert(ctx.players[1].score_units == 0);
   assert(ctx.players[0].status == PLAYER_STATUS_ACTIVE);
   assert(ctx.players[1].status == PLAYER_STATUS_ACTIVE);
 
@@ -168,148 +171,112 @@ static void test_start_game(void) {
 static void test_selection_flow_and_tie_break(void) {
   MatchContext ctx;
   match_init(&ctx, 201);
+  assert(match_join_lobby(&ctx, 10, "host", "a", 1) == JOIN_LOBBY_OK);
+  assert(match_join_lobby(&ctx, 20, "wrong", "b", 2) == JOIN_LOBBY_OK);
+  assert(match_join_lobby(&ctx, 30, "fastest", "c", 3) == JOIN_LOBBY_OK);
+  ctx.players[0].player_number = 1;
+  ctx.players[1].player_number = 2;
+  ctx.players[2].player_number = 99;
+  assert(match_start_game(&ctx, 10) == START_GAME_OK);
+  uint64_t start = 100;
+  assert(match_setup_selection_question(&ctx, 1001, 'B', 3, start));
+  uint64_t deadline = start + MAIN_SELECTION_NS;
+  char buf[2048];
+  assert(match_build_selection_question(&ctx, "Question", "{\"A\":\"x\",\"B\":\"y\"}",
+                                        15, buf, sizeof(buf)) > 0);
+  assert(!strstr(buf, "correct_choice") && strstr(buf, "\"selection_attempt\":1"));
 
-  match_join_lobby(&ctx, 10, "player_10", "token_10", 1);
-  match_join_lobby(&ctx, 20, "player_20", "token_20", 2);
-  match_join_lobby(&ctx, 30, "player_30", "token_30", 3);
+  assert(match_submit_selection_answer(&ctx, 20, 201, 1, 1001, "A", start, 1) == SELECTION_ANS_OK);
+  assert(match_submit_selection_answer(&ctx, 10, 201, 1, 1001, "B", deadline - 1, 3) == SELECTION_ANS_OK);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1001, "B", deadline - 1, 2) == SELECTION_ANS_OK);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1001, "A", deadline - 1, 4) ==
+         SELECTION_ANS_ERR_ALREADY_SUBMITTED);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1001, "B", deadline, 5) ==
+         SELECTION_ANS_ERR_TIMEOUT);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1001, "B", deadline + 1, 6) ==
+         SELECTION_ANS_ERR_TIMEOUT);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1002, "B", start, 7) ==
+         SELECTION_ANS_ERR_WRONG_QUESTION);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 2, 1001, "B", start, 8) ==
+         SELECTION_ANS_ERR_STALE_SELECTION);
+  assert(match_submit_selection_answer(&ctx, 99, 201, 1, 1001, "B", start, 9) ==
+         SELECTION_ANS_ERR_NOT_IN_MATCH);
+  assert(match_submit_selection_answer(&ctx, 30, 201, 1, 1001, "C", start, 10) ==
+         SELECTION_ANS_ERR_INVALID_CHOICE);
 
-  /* Bắt đầu trận -> trạng thái SELECTING_MAIN */
-  StartGameResult s_res = match_start_game(&ctx, 10);
-  assert(s_res == START_GAME_OK);
-  assert(ctx.state == MATCH_STATE_SELECTING_MAIN);
+  assert(match_evaluate_selection(&ctx, 1, deadline - 1) == -1);
+  assert(match_evaluate_selection(&ctx, 1, deadline) == 30);
+  assert(match_evaluate_selection(&ctx, 1, deadline) == -1);
+  assert(ctx.state == MATCH_STATE_ANNOUNCING_MAIN && ctx.current_round == 0);
+  assert(ctx.players[2].role == ROLE_MAIN && ctx.players[2].player_number == 99);
+  assert(ctx.players[0].role == ROLE_SUB && ctx.players[1].role == ROLE_SUB);
+  for (int i = 0; i < 3; ++i)
+    assert(ctx.players[i].status == PLAYER_STATUS_ACTIVE &&
+           ctx.players[i].score_units == INITIAL_SCORE_UNITS && ctx.players[i].skip_count == (i == 2));
+  assert(!match_finish_announcement(&ctx, 1, deadline + MAIN_ANNOUNCEMENT_NS - 1));
+  assert(!match_finish_announcement(&ctx, 2, deadline + MAIN_ANNOUNCEMENT_NS));
+  assert(match_finish_announcement(&ctx, 1, deadline + MAIN_ANNOUNCEMENT_NS));
+  assert(!match_finish_announcement(&ctx, 1, deadline + MAIN_ANNOUNCEMENT_NS));
+  puts("[PASS] P10 reception order, deadline, roles, points and announcement.");
+}
 
-  /* Thiết lập câu hỏi chọn người chơi chính với đáp án đúng là "B" */
-  match_setup_selection_question(&ctx, 1001, "B", 15);
-
-  /* 1. Kiểm tra format JSON câu hỏi: KHÔNG rò rỉ đáp án đúng */
-  char q_json[512];
-  int q_len = match_build_selection_question(
-      &ctx, "Thủ đô của Pháp là gì?",
-      "{\"A\":\"Lyon\",\"B\":\"Paris\",\"C\":\"Nice\",\"D\":\"Marseille\"}", 15,
-      q_json, sizeof(q_json));
-  assert(q_len > 0);
-  assert(strstr(q_json, "\"type\":\"SELECTION_QUESTION\"") != NULL);
-  assert(strstr(q_json, "\"Paris\"") != NULL);
-  assert(strstr(q_json, "correct_choice") == NULL);
-  assert(strstr(q_json, "\"correct\"") == NULL);
-
-  /* 2. Người chơi 10 nộp đáp án "A" (SAI) tại mốc thời gian t = 1000 ns */
-  SelectionAnswerResult r1 = match_submit_selection_answer(&ctx, 10, "A", 1000);
-  assert(r1 == SELECTION_ANS_OK);
-
-  /* 3. Người chơi 10 nộp lại -> Bị chặn ALREADY_SUBMITTED */
-  SelectionAnswerResult r1_dup =
-      match_submit_selection_answer(&ctx, 10, "B", 1500);
-  assert(r1_dup == SELECTION_ANS_ERR_ALREADY_SUBMITTED);
-
-  /* 4. Người chơi 20 nộp đáp án "B" (ĐÚNG) tại mốc thời gian t = 2000 ns */
-  SelectionAnswerResult r2 = match_submit_selection_answer(&ctx, 20, "B", 2000);
-  assert(r2 == SELECTION_ANS_OK);
-
-  /* 5. Người chơi 30 nộp đáp án "B" (ĐÚNG) tại mốc thời gian t = 2000 ns (BẰNG
-   * NHAU THEO ĐỘ PHÂN GIẢI THỜI GIAN -> TIE) */
-  SelectionAnswerResult r3 = match_submit_selection_answer(&ctx, 30, "B", 2000);
-  assert(r3 == SELECTION_ANS_OK);
-
-  /* 6. Đánh giá lựa chọn và phân vai:
-   * - Cả player 20 và player 30 đều trả lời đúng tại t = 2000 ns.
-   * - Quy tắc tie-break: ưu tiên user_id nhỏ hơn (20 < 30).
-   * -> Player 20 phải được chọn làm người chơi chính!
-   */
-  int64_t main_id = match_evaluate_selection(&ctx);
-  assert(main_id == 20);
-  assert(ctx.main_user_id == 20);
-  assert(ctx.players[0].role == ROLE_SUB);
-  assert(ctx.players[1].role == ROLE_MAIN);
-  assert(ctx.players[2].role == ROLE_SUB);
-  assert(ctx.state == MATCH_STATE_ROUND_ACTIVE);
-
-  /* 7. Kiểm tra sinh JSON ROLE_ASSIGNED */
-  char role_json[512];
-  int r_len = match_build_role_assigned(&ctx, role_json, sizeof(role_json));
-  assert(r_len > 0);
-  assert(strstr(role_json, "\"type\":\"ROLE_ASSIGNED\"") != NULL);
-  assert(strstr(role_json, "\"main_user_id\":20") != NULL);
-  assert(strstr(role_json, "\"player_20\"") != NULL);
-
-  printf("[PASS] test_selection_flow_and_tie_break: %s", role_json);
+static void test_selection_retry_100(void) {
+  MatchContext ctx;
+  match_init(&ctx, 202);
+  for (int i = 1; i <= 100; ++i)
+    assert(match_join_lobby(&ctx, i, "player", "token", i) == JOIN_LOBBY_OK);
+  assert(match_start_game(&ctx, 1) == START_GAME_OK);
+  uint64_t start = 100;
+  assert(match_setup_selection_question(&ctx, 7, 'A', 3, start));
+  for (int i = 1; i <= 100; ++i)
+    assert(match_submit_selection_answer(&ctx, i, 202, 1, 7, "B", start, i) == SELECTION_ANS_OK);
+  start += MAIN_SELECTION_NS;
+  assert(match_evaluate_selection(&ctx, 1, start) == 0 && ctx.main_user_id == -1);
+  assert(!match_setup_selection_question(&ctx, 7, 'A', 3, start));
+  assert(match_setup_selection_question(&ctx, 8, 'A', 3, start));
+  assert(match_evaluate_selection(&ctx, 1, start + MAIN_SELECTION_NS) == -1);
+  assert(match_evaluate_selection(&ctx, 2, start + MAIN_SELECTION_NS) == 0);
+  start += MAIN_SELECTION_NS;
+  assert(match_setup_selection_question(&ctx, 9, 'A', 3, start));
+  assert(match_submit_selection_answer(&ctx, 100, 202, 1, 7, "A", start, 101) ==
+         SELECTION_ANS_ERR_STALE_SELECTION);
+  for (int i = 100; i >= 1; --i)
+    assert(match_submit_selection_answer(&ctx, i, 202, 3, 9, "A", start, 202-i) == SELECTION_ANS_OK);
+  assert(match_evaluate_selection(&ctx, 3, start + MAIN_SELECTION_NS) == 100);
+  assert(ctx.player_count == 100 && ctx.current_round == 0);
+  for (int i = 0; i < 100; ++i)
+    assert(ctx.players[i].score_units == INITIAL_SCORE_UNITS &&
+           ctx.players[i].status == PLAYER_STATUS_ACTIVE &&
+           ctx.players[i].role == (i == 99 ? ROLE_MAIN : ROLE_SUB));
+  puts("[PASS] P10 retry, stale attempts and one MAIN in a 100-player roster.");
 }
 
 static void test_round_timer_deadlines(void) {
   MatchContext ctx;
   match_init(&ctx, 301);
-
-  match_join_lobby(&ctx, 1, "alice_main", "token_1", 1);
-  match_join_lobby(&ctx, 2, "bob_sub", "token_2", 2);
-
-  match_start_game(&ctx, 1);
-
-  /* Giả lập hoàn thành chọn người chơi chính: Alice là MAIN, Bob là SUB */
+  assert(match_join_lobby(&ctx, 1, "main", "one", 1) == JOIN_LOBBY_OK);
+  assert(match_join_lobby(&ctx, 2, "sub", "two", 2) == JOIN_LOBBY_OK);
+  assert(match_start_game(&ctx, 1) == START_GAME_OK);
+  ctx.current_round = 1;
   ctx.main_user_id = 1;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
-
-  /* Bắt đầu lượt thi chính thức với câu hỏi có đáp án đúng là "C" */
-  match_setup_round_question(&ctx, 2001, "C");
-  assert(ctx.state == MATCH_STATE_ROUND_ACTIVE);
-  assert(ctx.round_closed == false);
-
-  time_t start_t = ctx.round_started_at;
-
-  /* 1. Kiểm tra trong hạn 30s: Cả người phụ (Bob) và người chính (Alice) đều
-   * nộp đúng hạn */
-  time_t t_15s = start_t + 15;
-  assert(match_is_player_timed_out(&ctx, 2, t_15s) == false); /* Bob còn hạn */
-  assert(match_is_player_timed_out(&ctx, 1, t_15s) ==
-         false); /* Alice còn hạn */
-
-  /* Bob nộp đáp án đúng hạn tại t = 15s */
-  AnswerSubmitResult res_bob_ok =
-      match_submit_round_answer_validated(&ctx, 2, 301, 1, "C", t_15s, 15000);
-  assert(res_bob_ok == ANSWER_ACK_OK);
-  assert(ctx.round_answers[0].is_correct == true);
-
-  /* 2. Kiểm tra mốc t = 35s (> 30s hạn người phụ, <= 60s hạn người chính): */
-  time_t t_35s = start_t + 35;
-  assert(match_is_player_timed_out(&ctx, 2, t_35s) ==
-         true); /* Người phụ đã hết giờ (30s) */
-  assert(match_is_player_timed_out(&ctx, 1, t_35s) ==
-         false); /* Người chính còn giờ (60s) */
-
-  /* Thử thêm 1 người phụ khác (id=3) nộp ở mốc t = 35s -> Phải bị từ chối
-   * TIMEOUT */
-  ctx.players[2].user_id = 3;
-  ctx.players[2].role = ROLE_SUB;
-  ctx.players[2].status = PLAYER_STATUS_ACTIVE;
-  ctx.player_count = 3;
-  AnswerSubmitResult res_sub_late =
-      match_submit_round_answer_validated(&ctx, 3, 301, 1, "C", t_35s, 35000);
-  assert(res_sub_late == ANSWER_ACK_ERR_TIMEOUT);
-
-  /* Người chính (Alice) nộp đáp án đúng hạn ở mốc t = 45s (trước 60s) -> Thành
-   * công */
-  time_t t_45s = start_t + 45;
-  AnswerSubmitResult res_alice_ok =
-      match_submit_round_answer_validated(&ctx, 1, 301, 1, "C", t_45s, 45000);
-  assert(res_alice_ok == ANSWER_ACK_OK);
-
-  /* 3. Kiểm tra mốc t = 65s (> 60s hạn người chính): */
-  time_t t_65s = start_t + 65;
-  assert(match_is_player_timed_out(&ctx, 1, t_65s) ==
-         true); /* Người chính cũng đã hết hạn */
-
-  /* Khi hết hạn 60s, server gọi match_close_round chốt lượt */
-  match_close_round(&ctx);
-  assert(ctx.round_closed == true);
-  assert(ctx.state == MATCH_STATE_ROUND_EVALUATING);
-
-  /* 4. Mọi đáp án gửi đến sau khi đã chốt lượt đều bị từ chối */
-  AnswerSubmitResult res_late_closed =
-      match_submit_round_answer_validated(&ctx, 1, 301, 1, "C", t_65s, 65000);
-  assert(res_late_closed == ANSWER_ACK_ERR_INVALID_STATE);
-
-  printf("[PASS] test_round_timer_deadlines: 30s SUB & 60s MAIN & round close "
-         "verified!\n");
+  match_setup_round_question(&ctx, 10, "A");
+  assert(ctx.sub_deadline - ctx.round_started_at == 15 * SECOND_NS);
+  assert(ctx.main_deadline - ctx.round_started_at == 30 * SECOND_NS);
+  assert(!match_is_player_timed_out(&ctx, 2, ctx.sub_deadline - 1));
+  assert(match_is_player_timed_out(&ctx, 2, ctx.sub_deadline));
+  assert(match_is_player_timed_out(&ctx, 2, ctx.sub_deadline + 1));
+  assert(!match_try_close_round(&ctx, 1, ctx.sub_deadline + 1));
+  assert(match_submit_round_answer_validated(&ctx, 2, 301, 1, "A", ctx.sub_deadline, 1) == ANSWER_ACK_ERR_TIMEOUT);
+  assert(match_submit_round_answer_validated(&ctx, 2, 301, 1, "A", ctx.sub_deadline - 1, 2) == ANSWER_ACK_OK);
+  assert(match_submit_round_answer_validated(&ctx, 1, 301, 1, "A", ctx.main_deadline, 3) == ANSWER_ACK_ERR_TIMEOUT);
+  assert(match_submit_round_answer_validated(&ctx, 1, 301, 1, "A", ctx.main_deadline + 1, 4) == ANSWER_ACK_ERR_TIMEOUT);
+  assert(match_submit_round_answer_validated(&ctx, 1, 301, 1, "A", ctx.main_deadline - 1, 5) == ANSWER_ACK_OK);
+  assert(!match_try_close_round(&ctx, 2, ctx.main_deadline));
+  assert(match_try_close_round(&ctx, 1, ctx.main_deadline));
+  assert(!match_try_close_round(&ctx, 1, ctx.main_deadline));
+  puts("[PASS] P11 deadlines, late processing, stale timer and single closure.");
 }
 
 static void test_answer_submit_and_ack_validation(void) {
@@ -331,7 +298,7 @@ static void test_answer_submit_and_ack_validation(void) {
   ctx.current_round = 5;
   match_setup_round_question(&ctx, 501, "B");
 
-  time_t now = ctx.round_started_at;
+  uint64_t now = ctx.round_started_at;
 
   /* 1. Kiểm tra session/user không hợp lệ (user_id = 0 hoặc người lạ ngoài
    * trận) */
@@ -409,228 +376,60 @@ static void test_answer_submit_and_ack_validation(void) {
  * Unit tests cho P8.2: match_evaluate_round_pure & match_apply_evaluation
  * ========================================================================= */
 
-static void test_evaluate_main_correct(void) {
-  MatchContext ctx;
-  match_init(&ctx, 501);
-
-  /* Tạo 4 người chơi: 1 MAIN (10), 3 SUB (20, 30, 40) */
-  match_join_lobby(&ctx, 10, "alice_main", "tok_10", 1);
-  match_join_lobby(&ctx, 20, "bob_sub", "tok_20", 2);
-  match_join_lobby(&ctx, 30, "charlie_sub", "tok_30", 3);
-  match_join_lobby(&ctx, 40, "david_sub", "tok_40", 4);
-
-  match_start_game(&ctx, 10);
-  ctx.main_user_id = 10;
-  ctx.players[0].role = ROLE_MAIN;
-  ctx.players[1].role = ROLE_SUB;
-  ctx.players[2].role = ROLE_SUB;
-  ctx.players[3].role = ROLE_SUB;
-
-  /* Giả lập round 1: đáp án đúng là "A" */
-  match_setup_round_question(&ctx, 1, "A");
-
-  /* Alice (MAIN) trả lời A (đúng) */
-  match_submit_round_answer_validated(&ctx, 10, 501, 1, "A", ctx.round_started_at + 10, 1000);
-  /* Bob (SUB) trả lời A (đúng) */
-  match_submit_round_answer_validated(&ctx, 20, 501, 1, "A", ctx.round_started_at + 5, 500);
-  /* Charlie (SUB) trả lời B (sai) */
-  match_submit_round_answer_validated(&ctx, 30, 501, 1, "B", ctx.round_started_at + 6, 600);
-  /* David (SUB) không nộp (coi như sai/hết hạn) */
-
-  match_close_round(&ctx);
-
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_round_pure(&ctx, &eval);
-  assert(rc == 0);
-  assert(eval.outcome == ROUND_OUTCOME_MAIN_CORRECT);
-  assert(eval.winner_user_id == -1); /* Vẫn còn Bob đúng nên chưa thắng trận */
-  assert(eval.new_match_state == MATCH_STATE_ROUND_ACTIVE);
-  assert(eval.new_main_id == 10); /* Alice tiếp tục làm người chính */
-
-  /* Điểm: Charlie (1000) và David (1000) bị loại -> Alice nhận 2000 -> mới = 3000 */
-  /* Delta của Alice */
-  assert(eval.player_deltas[0].user_id == 10);
-  assert(eval.player_deltas[0].score_delta_units == 2000);
-  assert(eval.player_deltas[0].new_score_units == 3000);
-  assert(eval.player_deltas[0].new_status == PLAYER_STATUS_ACTIVE);
-
-  /* Delta của Bob (đúng): giữ nguyên 1000 */
-  assert(eval.player_deltas[1].user_id == 20);
-  assert(eval.player_deltas[1].score_delta_units == 0);
-  assert(eval.player_deltas[1].new_score_units == 1000);
-  assert(eval.player_deltas[1].new_status == PLAYER_STATUS_ACTIVE);
-
-  /* Delta của Charlie (sai): bị trừ 1000, new = 0, ELIMINATED */
-  assert(eval.player_deltas[2].user_id == 30);
-  assert(eval.player_deltas[2].score_delta_units == -1000);
-  assert(eval.player_deltas[2].new_score_units == 0);
-  assert(eval.player_deltas[2].new_status == PLAYER_STATUS_ELIMINATED);
-
-  /* Delta của David (không nộp): bị trừ 1000, new = 0, ELIMINATED */
-  assert(eval.player_deltas[3].user_id == 40);
-  assert(eval.player_deltas[3].score_delta_units == -1000);
-  assert(eval.player_deltas[3].new_score_units == 0);
-  assert(eval.player_deltas[3].new_status == PLAYER_STATUS_ELIMINATED);
-
-  /* Áp dụng vào ctx */
-  match_apply_evaluation(&ctx, &eval);
-  assert(ctx.players[0].score_units == 3000);
-  assert(ctx.players[1].score_units == 1000);
-  assert(ctx.players[2].status == PLAYER_STATUS_ELIMINATED);
-  assert(ctx.players[3].status == PLAYER_STATUS_ELIMINATED);
-
-  printf("[PASS] test_evaluate_main_correct: points transferred & eliminated correctly!\n");
+static void test_v13_scoring(void) {
+  const struct {
+    bool main_correct;
+    int points, wrong, correct, main_after, sub_bonus, discarded;
+  } cases[] = {
+    {true,  0,   0,  1,   10, 10, 0},
+    {true,  20,  3,  1,   60, 10, 0},
+    {false, 35,  2,  3,    0, 28, 1},
+    {false, 20,  0,  4,    0, 15, 0},
+    {false, 0,   0,  3,    0, 10, 0},
+    {false, 20,  2,  1,    0, 50, 0},
+    {false, 20,  1,  0,    0,  0, 0},
+    {true,  0,  99,  0, 1000,  0, 0},
+    {false, 100, 0, 99,    0, 11, 1}
+  };
+  for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+    MatchContext ctx;
+    match_init(&ctx, 90);
+    ctx.player_count = 1 + cases[k].wrong + cases[k].correct;
+    ctx.main_user_id = 1;
+    ctx.players[0].score_units = cases[k].points;
+    for (int i = 0; i < ctx.player_count; ++i) {
+      ctx.players[i].user_id = i + 1;
+      ctx.players[i].role = i ? ROLE_SUB : ROLE_MAIN;
+      ctx.players[i].status = PLAYER_STATUS_ACTIVE;
+      if (i) ctx.players[i].score_units = 5;
+    }
+    if (ctx.player_count < MAX_MATCH_PLAYERS) {
+      int i = ctx.player_count++;
+      ctx.players[i].user_id = i + 1;
+      ctx.players[i].status = PLAYER_STATUS_ELIMINATED;
+    }
+    if (cases[k].main_correct)
+      ctx.round_answers[ctx.round_answer_count++] =
+          (SelectionAnswerRecord){.user_id=1, .answered=true, .is_correct=true};
+    for (int i = 1; i <= cases[k].correct; ++i)
+      ctx.round_answers[ctx.round_answer_count++] =
+          (SelectionAnswerRecord){.user_id=i+1, .answered=true, .is_correct=true};
+    RoundEvaluationResult eval;
+    assert(match_evaluate_round_pure(&ctx, &eval) == 0);
+    assert(eval.main_timeout == !cases[k].main_correct);
+    assert(eval.sub_wrong == cases[k].wrong && eval.sub_correct == cases[k].correct);
+    assert(eval.discarded == cases[k].discarded);
+    assert(eval.player_deltas[0].new_score_units == cases[k].main_after);
+    for (int i = 1; i < ctx.player_count; ++i)
+      assert(eval.player_deltas[i].score_delta_units == (i <= cases[k].correct ? cases[k].sub_bonus : 0));
+    assert(ctx.players[0].score_units == cases[k].points);
+    if (cases[k].main_correct) {
+      ctx.players[0].score_units = INT32_MAX;
+      assert(match_evaluate_round_pure(&ctx, &eval) < 0);
+    }
+  }
+  puts("[PASS] P11 integer scoring, timeout, remainder, overflow and 100 players.");
 }
-
-static void test_evaluate_main_correct_and_wins(void) {
-  MatchContext ctx;
-  match_init(&ctx, 502);
-
-  match_join_lobby(&ctx, 10, "alice_main", "tok_10", 1);
-  match_join_lobby(&ctx, 20, "bob_sub", "tok_20", 2);
-
-  match_start_game(&ctx, 10);
-  ctx.main_user_id = 10;
-  ctx.players[0].role = ROLE_MAIN;
-  ctx.players[1].role = ROLE_SUB;
-
-  match_setup_round_question(&ctx, 1, "B");
-
-  /* Alice đúng, Bob sai */
-  match_submit_round_answer_validated(&ctx, 10, 502, 1, "B", ctx.round_started_at + 10, 1000);
-  match_submit_round_answer_validated(&ctx, 20, 502, 1, "C", ctx.round_started_at + 5, 500);
-
-  match_close_round(&ctx);
-
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_round_pure(&ctx, &eval);
-  assert(rc == 0);
-  assert(eval.outcome == ROUND_OUTCOME_MAIN_CORRECT);
-  assert(eval.winner_user_id == 10); /* Bob sai -> hết người phụ đúng -> Alice thắng! */
-  assert(eval.new_match_state == MATCH_STATE_ENDED);
-  assert(eval.player_deltas[0].new_score_units == 2000);
-
-  match_apply_evaluation(&ctx, &eval);
-  assert(ctx.winner_user_id == 10);
-  assert(ctx.state == MATCH_STATE_ENDED);
-
-  printf("[PASS] test_evaluate_main_correct_and_wins: main wins match verified!\n");
-}
-
-static void test_evaluate_main_wrong_and_role_transfer(void) {
-  MatchContext ctx;
-  match_init(&ctx, 503);
-
-  /* 1 MAIN (Alice=10), 3 SUB (Bob=20, Charlie=30, David=40) */
-  match_join_lobby(&ctx, 10, "alice_main", "tok_10", 1);
-  match_join_lobby(&ctx, 20, "bob_sub", "tok_20", 2);
-  match_join_lobby(&ctx, 30, "charlie_sub", "tok_30", 3);
-  match_join_lobby(&ctx, 40, "david_sub", "tok_40", 4);
-
-  match_start_game(&ctx, 10);
-  ctx.main_user_id = 10;
-  ctx.players[0].role = ROLE_MAIN;
-  ctx.players[1].role = ROLE_SUB;
-  ctx.players[2].role = ROLE_SUB;
-  ctx.players[3].role = ROLE_SUB;
-
-  match_setup_round_question(&ctx, 1, "D");
-
-  /* Alice sai (nộp A) */
-  match_submit_round_answer_validated(&ctx, 10, 503, 1, "A", ctx.round_started_at + 10, 1000);
-
-  /* Charlie đúng tại ns=400 (sớm nhất) */
-  match_submit_round_answer_validated(&ctx, 30, 503, 1, "D", ctx.round_started_at + 4, 400);
-
-  /* Bob đúng tại ns=800 (muộn hơn Charlie) */
-  match_submit_round_answer_validated(&ctx, 20, 503, 1, "D", ctx.round_started_at + 8, 800);
-
-  /* David sai (nộp B) */
-  match_submit_round_answer_validated(&ctx, 40, 503, 1, "B", ctx.round_started_at + 9, 900);
-
-  match_close_round(&ctx);
-
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_round_pure(&ctx, &eval);
-  assert(rc == 0);
-  assert(eval.outcome == ROUND_OUTCOME_MAIN_WRONG);
-  assert(eval.winner_user_id == -1);
-  assert(eval.new_match_state == MATCH_STATE_ROUND_ACTIVE);
-
-  /* Charlie đúng sớm nhất -> trở thành tân người chính */
-  assert(eval.new_main_id == 30);
-  assert(eval.player_deltas[2].new_role == ROLE_MAIN);
-
-  /* Alice bị loại */
-  assert(eval.player_deltas[0].new_status == PLAYER_STATUS_ELIMINATED);
-  assert(eval.player_deltas[0].new_score_units == 0);
-
-  /* Điểm của Alice (1000 units) chia cho 3 người phụ còn sống (Bob, Charlie, David):
-   * 1000 / 3 = 333 units mỗi người, dư 1 unit được ưu tiên cho Charlie (đúng sớm nhất) -> Charlie nhận +334, Bob +333, David +333 */
-  assert(eval.player_deltas[2].user_id == 30); /* Charlie */
-  assert(eval.player_deltas[2].score_delta_units == 334);
-  assert(eval.player_deltas[2].new_score_units == 1334);
-
-  assert(eval.player_deltas[1].user_id == 20); /* Bob */
-  assert(eval.player_deltas[1].score_delta_units == 333);
-  assert(eval.player_deltas[1].new_score_units == 1333);
-
-  assert(eval.player_deltas[3].user_id == 40); /* David (sai nhưng vẫn sống nhận phần chia) */
-  assert(eval.player_deltas[3].score_delta_units == 333);
-  assert(eval.player_deltas[3].new_score_units == 1333);
-
-  /* Tổng điểm 4 người trước và sau bảo toàn: 1000*4 = 4000 = 0 + 1333 + 1334 + 1333 */
-  int32_t total_after = eval.player_deltas[0].new_score_units +
-                        eval.player_deltas[1].new_score_units +
-                        eval.player_deltas[2].new_score_units +
-                        eval.player_deltas[3].new_score_units;
-  assert(total_after == 4000);
-
-  match_apply_evaluation(&ctx, &eval);
-  assert(ctx.main_user_id == 30);
-  assert(ctx.players[0].status == PLAYER_STATUS_ELIMINATED);
-  assert(ctx.players[2].role == ROLE_MAIN);
-
-  printf("[PASS] test_evaluate_main_wrong_and_role_transfer: score split & role reassigned successfully!\n");
-}
-
-static void test_evaluate_all_wrong_no_winner(void) {
-  MatchContext ctx;
-  match_init(&ctx, 504);
-
-  match_join_lobby(&ctx, 10, "alice_main", "tok_10", 1);
-  match_join_lobby(&ctx, 20, "bob_sub", "tok_20", 2);
-
-  match_start_game(&ctx, 10);
-  ctx.main_user_id = 10;
-  ctx.players[0].role = ROLE_MAIN;
-  ctx.players[1].role = ROLE_SUB;
-
-  match_setup_round_question(&ctx, 1, "C");
-
-  /* Cả Alice và Bob đều trả lời sai */
-  match_submit_round_answer_validated(&ctx, 10, 504, 1, "A", ctx.round_started_at + 10, 1000);
-  match_submit_round_answer_validated(&ctx, 20, 504, 1, "B", ctx.round_started_at + 5, 500);
-
-  match_close_round(&ctx);
-
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_round_pure(&ctx, &eval);
-  assert(rc == 0);
-  assert(eval.outcome == ROUND_OUTCOME_MAIN_WRONG);
-  assert(eval.winner_user_id == -1); /* Không ai thắng */
-  assert(eval.new_match_state == MATCH_STATE_ENDED);
-
-  match_apply_evaluation(&ctx, &eval);
-  assert(ctx.state == MATCH_STATE_ENDED);
-  assert(ctx.winner_user_id == -1);
-
-  printf("[PASS] test_evaluate_all_wrong_no_winner: ended with no winner verified!\n");
-}
-
-/* =========================================================================
- * Unit tests cho P8.3: match_evaluate_and_commit_round (atomic, single-eval)
- * ========================================================================= */
 
 static void test_p8_3_atomic_commit_and_single_eval(void) {
   MatchContext ctx;
@@ -642,6 +441,7 @@ static void test_p8_3_atomic_commit_and_single_eval(void) {
   match_join_lobby(&ctx, 3, "charlie", "tok_3", 3);
 
   match_start_game(&ctx, 1);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.main_user_id = 1;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
@@ -672,8 +472,8 @@ static void test_p8_3_atomic_commit_and_single_eval(void) {
   assert(ctx.round_evaluated == true);
 
   /* Kiểm tra điểm: Alice nhận 1000 của Charlie -> Alice=2000, Bob=1000, Charlie=0 (bị loại) */
-  assert(ctx.players[0].score_units == 2000);
-  assert(ctx.players[1].score_units == 1000);
+  assert(ctx.players[0].score_units == 20);
+  assert(ctx.players[1].score_units == 10);
   assert(ctx.players[2].score_units == 0);
   assert(ctx.players[2].status == PLAYER_STATUS_ELIMINATED);
 
@@ -683,8 +483,8 @@ static void test_p8_3_atomic_commit_and_single_eval(void) {
   assert(err_dup == -3);
 
   /* Điểm tuyệt đối không bị thay đổi thêm một lần nữa */
-  assert(ctx.players[0].score_units == 2000);
-  assert(ctx.players[1].score_units == 1000);
+  assert(ctx.players[0].score_units == 20);
+  assert(ctx.players[1].score_units == 10);
 
   /* 4. Kiểm tra JSON ROUND_RESULT sinh ra đúng định dạng */
   char res_json[1024];
@@ -705,6 +505,7 @@ static void test_p8_3_atomic_rollback_on_integrity_error(void) {
   match_join_lobby(&ctx, 2, "bob", "tok_2", 2);
 
   match_start_game(&ctx, 1);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.main_user_id = 1;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
@@ -745,22 +546,16 @@ static void test_p8_5_game_finished_with_winner(void) {
   match_join_lobby(&ctx, 20, "bob", "tok_20", 2);
 
   match_start_game(&ctx, 10);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.main_user_id = 10;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
 
   /* Giả lập câu hỏi và lượt thi đấu: Alice trả lời đúng, Bob trả lời sai */
-  match_setup_round_question(&ctx, 1, "C");
-  match_submit_round_answer_validated(&ctx, 10, 701, 1, "C", ctx.round_started_at + 10, 1000);
-  match_submit_round_answer_validated(&ctx, 20, 701, 1, "D", ctx.round_started_at + 5, 500);
-  match_close_round(&ctx);
-
-  /* Chấm lượt */
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_and_commit_round(&ctx, &eval);
-  assert(rc == 0);
-
-  /* Kiểm tra điều kiện kết thúc trận */
+  /* Exercise the legacy serializer with a completed match fixture. */
+  ctx.state = MATCH_STATE_ENDED;
+  ctx.winner_user_id = 10;
+  ctx.players[0].score_units = 20;
   MatchEndReason reason;
   bool is_finished = match_is_game_finished(&ctx, &reason);
   assert(is_finished == true);
@@ -776,7 +571,7 @@ static void test_p8_5_game_finished_with_winner(void) {
   assert(strstr(buf, "\"winner_user_id\":10") != NULL);
   assert(strstr(buf, "\"winner_username\":\"alice\"") != NULL);
   assert(strstr(buf, "\"final_scores\"") != NULL);
-  assert(strstr(buf, "\"score\":2000") != NULL); /* Alice gom trọn 2000 units */
+  assert(strstr(buf, "\"score\":20") != NULL); /* Alice gom trọn 2000 units */
 
   printf("[PASS] test_p8_5_game_finished_with_winner: winner broadcast & reason verified!\n");
 }
@@ -790,22 +585,15 @@ static void test_p8_5_game_finished_no_winner(void) {
   match_join_lobby(&ctx, 20, "bob", "tok_20", 2);
 
   match_start_game(&ctx, 10);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.main_user_id = 10;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
 
   /* Giả lập câu hỏi: Cả Alice và Bob đều trả lời sai */
-  match_setup_round_question(&ctx, 1, "A");
-  match_submit_round_answer_validated(&ctx, 10, 702, 1, "B", ctx.round_started_at + 10, 1000);
-  match_submit_round_answer_validated(&ctx, 20, 702, 1, "C", ctx.round_started_at + 5, 500);
-  match_close_round(&ctx);
-
-  /* Chấm lượt */
-  RoundEvaluationResult eval;
-  int rc = match_evaluate_and_commit_round(&ctx, &eval);
-  assert(rc == 0);
-
-  /* Kiểm tra điều kiện kết thúc trận */
+  /* Exercise the legacy serializer with a completed match fixture. */
+  ctx.state = MATCH_STATE_ENDED;
+  ctx.winner_user_id = -1;
   MatchEndReason reason;
   bool is_finished = match_is_game_finished(&ctx, &reason);
   assert(is_finished == true);
@@ -875,6 +663,7 @@ static void test_p9_1_active_player_sockets_filtering(void) {
   match_join_lobby(&ctx, 4, "p4", "t4", 40);
 
   match_start_game(&ctx, 1);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.players[2].status = PLAYER_STATUS_ELIMINATED;
   ctx.players[3].status = PLAYER_STATUS_DISCONNECTED;
   ctx.players[3].socket_fd = -1;
@@ -977,6 +766,7 @@ static void test_p9_2_concurrent_evaluation_single_commit(void) {
   match_join_lobby(&ctx, 3, "carol_sub", "tok_3", 3);
 
   match_start_game(&ctx, 1);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.main_user_id = 1;
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
@@ -984,9 +774,9 @@ static void test_p9_2_concurrent_evaluation_single_commit(void) {
 
   match_setup_round_question(&ctx, 1, "A");
   /* Main đúng "A", Sub 1 đúng "A", Sub 2 sai "B" */
-  match_submit_round_answer_validated(&ctx, 1, 920, 1, "A", time(NULL), 100);
-  match_submit_round_answer_validated(&ctx, 2, 920, 1, "A", time(NULL), 200);
-  match_submit_round_answer_validated(&ctx, 3, 920, 1, "B", time(NULL), 300);
+  match_submit_round_answer_validated(&ctx, 1, 920, 1, "A", match_get_server_time_ns(), 100);
+  match_submit_round_answer_validated(&ctx, 2, 920, 1, "A", match_get_server_time_ns(), 200);
+  match_submit_round_answer_validated(&ctx, 3, 920, 1, "B", match_get_server_time_ns(), 300);
 
   match_close_round(&ctx);
 
@@ -1039,11 +829,11 @@ static void test_p9_2_concurrent_evaluation_single_commit(void) {
   for (int p = 0; p < ctx.player_count; p++) {
     total_score += ctx.players[p].score_units;
   }
-  assert(total_score == 3000);
+  assert(total_score == 30);
 
   /* Alice nhận 1000 từ Carol: 2000 units. Bob giữ 1000 units. Carol: 0 units */
-  assert(ctx.players[0].score_units == 2000);
-  assert(ctx.players[1].score_units == 1000);
+  assert(ctx.players[0].score_units == 20);
+  assert(ctx.players[1].score_units == 10);
   assert(ctx.players[2].score_units == 0);
   assert(ctx.players[2].status == PLAYER_STATUS_ELIMINATED);
 
@@ -1069,7 +859,7 @@ static void *thread_answer_worker(void *arg)
 
   TEST_MUTEX_LOCK(ca->lock);
   AnswerSubmitResult res = match_submit_round_answer_validated(
-      ca->ctx, ca->user_id, ca->ctx->match_id, ca->round_id, "A", time(NULL),
+      ca->ctx, ca->user_id, ca->ctx->match_id, ca->round_id, "A", match_get_server_time_ns(),
       match_get_server_time_ns());
   TEST_MUTEX_UNLOCK(ca->lock);
 
@@ -1096,6 +886,7 @@ static void test_p9_2_concurrent_duplicate_answer_submit(void) {
   match_join_lobby(&ctx, 51, "other_player", "tok_51", 2);
 
   match_start_game(&ctx, 50);
+  ctx.current_round = 1; /* Simulate the server opening gameplay round 1. */
   ctx.players[0].role = ROLE_MAIN;
   ctx.players[1].role = ROLE_SUB;
   match_setup_round_question(&ctx, 1, "A");
@@ -1147,29 +938,301 @@ static void test_p9_2_concurrent_duplicate_answer_submit(void) {
   printf("[PASS] test_p9_2_concurrent_duplicate_answer_submit: 8 concurrent submits exactly 1 accepted!\n");
 }
 
+static void test_maximum_roster_frames(void) {
+  MatchContext ctx;
+  match_init(&ctx, INT64_MAX);
+  ctx.current_round = INT_MAX;
+  ctx.player_count = MAX_MATCH_PLAYERS;
+  RoundEvaluationResult result = {0};
+  result.round_id = INT_MAX;
+  result.delta_count = MAX_MATCH_PLAYERS;
+  result.outcome = ROUND_OUTCOME_MAIN_CORRECT;
+  result.winner_user_id = INT64_MAX;
+  result.new_main_id = INT64_MAX;
+
+  for (int i = 0; i < MAX_MATCH_PLAYERS; ++i) {
+    MatchPlayer *p = &ctx.players[i];
+    p->user_id = INT64_MAX - i;
+    p->score_units = INT32_MAX;
+    p->status = PLAYER_STATUS_ACTIVE;
+    p->role = ROLE_SUB;
+    memset(p->username, 1, USERNAME_MAX_LEN);
+    p->username[USERNAME_MAX_LEN] = '\0';
+    result.player_deltas[i].user_id = p->user_id;
+    result.player_deltas[i].score_delta_units = INT32_MIN;
+    result.player_deltas[i].new_score_units = INT32_MAX;
+    result.player_deltas[i].new_status = PLAYER_STATUS_ACTIVE;
+    result.player_deltas[i].new_role = ROLE_SUB;
+  }
+  static char frame[NET_MAX_MSG_LEN + 1];
+  char legacy[4096];
+  assert(match_build_round_result(&result, legacy, sizeof(legacy)) < 0);
+  assert(match_build_score_updated(&ctx, legacy, sizeof(legacy)) < 0);
+  int roster = match_build_lobby_updated(&ctx, frame, sizeof(frame));
+  assert(roster > 8192 && roster <= NET_MAX_MSG_LEN && frame[roster - 1] == '\n');
+  assert(json_wire_object(frame) && strstr(frame, "\\u0001"));
+  int scores = match_build_score_updated(&ctx, frame, sizeof(frame));
+  assert(scores > 8192 && scores <= NET_MAX_MSG_LEN && frame[scores - 1] == '\n');
+  assert(json_wire_object(frame));
+  int round = match_build_round_result(&result, frame, sizeof(frame));
+  assert(round > 8192 && round <= NET_MAX_MSG_LEN && frame[round - 1] == '\n');
+  assert(json_wire_object(frame));
+  printf("[PASS] Worst-case 100 players: lobby=%d scores=%d result=%d bytes.\n",
+         roster, scores, round);
+}
+
+static void test_lobby_countdown_v13(void) {
+  for (int count = 2; count <= 100; count = count == 2 ? 10 : count == 10 ? 100 : 101) {
+    MatchContext ctx;
+    match_init(&ctx, 99);
+    assert(match_begin_countdown(&ctx, 1, 0) == START_GAME_ERR_NOT_IN_LOBBY);
+    bool seen[MAX_MATCH_PLAYERS + 1] = {false};
+    bool changed = false;
+    for (int i = 1; i <= count; ++i) {
+      assert(match_join_lobby(&ctx, i, "player", "token", i) == JOIN_LOBBY_OK);
+      int number = ctx.players[i - 1].player_number;
+      assert(number >= 1 && number <= 100 && !seen[number]);
+      seen[number] = true;
+      assert(!ctx.players[i - 1].ready);
+      if (i == 1)
+        assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_ENOUGH_PLAYERS);
+    }
+    if (count == 100)
+      assert(match_join_lobby(&ctx, 101, "extra", "token", 101) == JOIN_LOBBY_ERR_LOBBY_FULL);
+    assert(match_begin_countdown(&ctx, 2, 100) == START_GAME_ERR_UNAUTHORIZED);
+    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_READY);
+    assert(match_set_ready(&ctx, 101, true, &changed) == LOBBY_CHANGE_NOT_MEMBER);
+    for (int i = 1; i <= count; ++i)
+      assert(match_set_ready(&ctx, i, true, &changed) == LOBBY_CHANGE_OK && changed);
+    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK && !changed);
+    assert(match_set_ready(&ctx, 1, false, &changed) == LOBBY_CHANGE_OK && changed);
+    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_READY);
+    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK);
+    assert(match_leave_lobby(&ctx, 1) == LOBBY_CHANGE_HOST_PENDING);
+    assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_OK);
+    assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
+    assert(!ctx.players[count - 1].ready);
+    assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
+    int number_before = ctx.players[0].player_number;
+
+    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_OK);
+    uint64_t first = ctx.countdown_id;
+    assert(ctx.countdown_deadline_ms == 10100 && ctx.state == MATCH_STATE_COUNTDOWN);
+    assert(match_begin_countdown(&ctx, 1, 101) == START_GAME_ERR_INVALID_STATE);
+    assert(match_set_ready(&ctx, 1, false, &changed) == LOBBY_CHANGE_INVALID_STATE);
+    assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_INVALID_STATE);
+    assert(match_finish_countdown(&ctx, first, 10099) == START_GAME_ERR_INVALID_STATE);
+    assert(match_remove_player(&ctx, count));
+    assert(match_finish_countdown(&ctx, first, 10100) != START_GAME_OK);
+    assert(ctx.state == MATCH_STATE_LOBBY);
+
+    assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
+    assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
+    assert(match_begin_countdown(&ctx, 1, 20000) == START_GAME_OK);
+    assert(match_finish_countdown(&ctx, first, 30000) == START_GAME_ERR_INVALID_STATE);
+    assert(match_finish_countdown(&ctx, ctx.countdown_id, 30000) == START_GAME_OK);
+    assert(ctx.state == MATCH_STATE_SELECTING_MAIN && ctx.players[0].player_number == number_before);
+    assert(match_finish_countdown(&ctx, ctx.countdown_id, 30001) == START_GAME_ERR_INVALID_STATE);
+  }
+  puts("[PASS] V1.3 Ready, limits, unique numbers and 10-second countdown.");
+}
+
+static void test_p12_skip_and_successor(void) {
+  struct Case { int p,w,c,remain,bonus,rest; } samples[] = {
+    {0,0,3,0,10,0}, {40,2,4,20,20,0}, {35,2,3,18,22,1},
+    {1,0,1,1,10,0}, {100,0,99,50,10,50}, {35,3,0,18,0,0}
+  };
+  for (size_t k=0; k<sizeof(samples)/sizeof(samples[0]); ++k) {
+    struct Case c = samples[k];
+    MatchContext m;
+    match_init(&m, 50);
+    m.current_round=1;
+    m.main_user_id=1;
+    m.main_generation=1;
+    m.player_count=1+c.w+c.c;
+    for (int i=0; i<m.player_count; ++i) {
+      m.players[i].user_id=i+1;
+      m.players[i].status=PLAYER_STATUS_ACTIVE;
+      m.players[i].role=i ? ROLE_SUB : ROLE_MAIN;
+      m.players[i].socket_fd=i+1;
+    }
+    m.players[0].score_units=c.p;
+    m.players[0].skip_count=1;
+    match_setup_round_question(&m, 11, "A");
+    uint64_t at=m.round_started_at;
+    assert(match_submit_skip(&m,2,50,1,at)==ANSWER_ACK_ERR_INVALID_ROLE);
+    assert(match_submit_skip(&m,1,50,0,at)==ANSWER_ACK_ERR_INVALID_ROUND);
+    assert(match_submit_skip(&m,1,50,1,m.main_deadline)==ANSWER_ACK_ERR_TIMEOUT);
+    assert(match_submit_skip(&m,1,50,1,at)==ANSWER_ACK_OK);
+    assert(match_submit_skip(&m,1,50,1,at)==ANSWER_ACK_ERR_SKIP_USED);
+    assert(match_submit_round_answer_validated(&m,1,50,1,"A",at,1)==ANSWER_ACK_ERR_ALREADY_SUBMITTED);
+    for (int i=1; i<=c.c; ++i)
+      assert(match_submit_round_answer_validated(&m,i+1,50,1,"A",at,i+1)==ANSWER_ACK_OK);
+    match_close_round(&m);
+    RoundEvaluationResult eval;
+    assert(match_evaluate_and_commit_round(&m,&eval)==0);
+    assert(eval.outcome==ROUND_OUTCOME_MAIN_SKIPPED);
+    assert(eval.discarded==c.rest && eval.sub_wrong==c.w);
+    assert(eval.pending_end==(c.c==0));
+    assert(m.players[0].score_units==c.remain && m.players[0].skip_count==0);
+    for(int i=1; i<m.player_count; ++i) {
+      assert(m.players[i].score_units==(i<=c.c?c.bonus:0));
+      assert(m.players[i].status==(i<=c.c?PLAYER_STATUS_ACTIVE:PLAYER_STATUS_ELIMINATED));
+    }
+    assert(match_evaluate_and_commit_round(&m,&eval)!=0);
+    ++m.current_round;
+    match_setup_round_question(&m,12,"A");
+    assert(match_submit_skip(&m,1,50,2,m.round_started_at)==ANSWER_ACK_ERR_SKIP_USED);
+    if (c.w) {
+      assert(match_submit_skip(&m,m.player_count,50,2,m.round_started_at)==ANSWER_ACK_ERR_UNAUTHORIZED);
+      assert(match_submit_round_answer_validated(&m,m.player_count,50,2,"A",
+               m.round_started_at,99)==ANSWER_ACK_ERR_UNAUTHORIZED);
+    }
+    int routes[MAX_MATCH_PLAYERS];
+    assert(match_get_active_player_sockets(&m,false,routes,MAX_MATCH_PLAYERS)==c.c+1);
+    for (int i=0;i<=c.c;++i) assert(routes[i]==i+1);
+  }
+  MatchContext m;
+  match_init(&m,51);
+  m.main_user_id=1;
+  m.main_generation=1;
+  m.current_round=1;
+  m.player_count=3;
+  for(int i=0;i<3;++i) {
+    m.players[i].user_id=i+1;
+    m.players[i].player_number=i+10;
+    m.players[i].status=PLAYER_STATUS_ACTIVE;
+    m.players[i].role=i?ROLE_SUB:ROLE_MAIN;
+  }
+  m.players[0].skip_count=1;
+  match_setup_round_question(&m,11,"A");
+  uint64_t at=m.round_started_at;
+  assert(match_submit_round_answer_validated(&m,1,51,1,"B",at,1)==ANSWER_ACK_OK);
+  assert(match_submit_skip(&m,1,51,1,at)==ANSWER_ACK_ERR_ALREADY_SUBMITTED);
+  assert(match_submit_round_answer_validated(&m,2,51,1,"A",at,3)==ANSWER_ACK_OK);
+  assert(match_submit_round_answer_validated(&m,3,51,1,"A",at,2)==ANSWER_ACK_OK);
+  assert(match_try_close_round(&m,1,at));
+  RoundEvaluationResult eval;
+  assert(match_evaluate_and_commit_round(&m,&eval)==0);
+  assert(eval.new_main_id==3 && m.main_user_id==-1);
+  m.result_deadline=at+ROUND_RESULT_NS;
+  assert(!match_finish_round_announcement(&m,2,m.result_deadline));
+  assert(!match_finish_round_announcement(&m,1,m.result_deadline-1));
+  assert(match_finish_round_announcement(&m,1,m.result_deadline));
+  assert(!match_finish_round_announcement(&m,1,m.result_deadline));
+  assert(m.main_user_id==3 && m.players[2].skip_count==1 && m.players[2].score_units==10);
+  assert(m.players[2].player_number==12 && m.players[0].status==PLAYER_STATUS_ELIMINATED);
+  assert(!match_finish_successor_announcement(&m,1,m.announcement_deadline_ns));
+  assert(match_finish_successor_announcement(&m,2,m.announcement_deadline_ns));
+  puts("[PASS] P12 skip, integer scoring, elimination and reception-ordered MAIN handoff.");
+}
+
+static void test_p13_cycle_and_ranking(void) {
+  MatchContext ctx;
+  match_init(&ctx, 13);
+  ctx.player_count = 4;
+  ctx.main_user_id = 1;
+  ctx.main_generation = 1;
+  ctx.players[0].skip_count = 1;
+  for (int i = 0; i < 4; ++i) {
+    ctx.players[i].user_id = i + 1;
+    ctx.players[i].status = PLAYER_STATUS_ACTIVE;
+    ctx.players[i].role = i ? ROLE_SUB : ROLE_MAIN;
+  }
+  ctx.current_round = 19;
+  ctx.rounds_completed = ctx.cycle_completed = 18;
+  for (int round = 19; round <= 20; ++round) {
+    ctx.current_round = round;
+    match_setup_round_question(&ctx, round, "A");
+    for (int i = 1; i <= 4; ++i)
+      assert(match_submit_round_answer_validated(&ctx,i,13,round,"A",
+                   ctx.round_started_at,i)==ANSWER_ACK_OK);
+    assert(match_try_close_round(&ctx, round, ctx.round_started_at));
+    RoundEvaluationResult result;
+    assert(match_evaluate_and_commit_round(&ctx,&result)==0);
+    assert(match_evaluate_and_commit_round(&ctx,&result)!=0);
+    assert(ctx.rounds_completed==round && ctx.cycle_completed==round);
+    assert(ctx.players[0].skip_count==1 && ctx.main_user_id==1);
+    const char *reason=match_terminal_reason(&ctx);
+    assert(round==19 ? reason==NULL : strcmp(reason,"MAIN_CYCLE_COMPLETED")==0);
+  }
+  ctx.players[0].score_units = 30;
+  ctx.players[1].score_units = 30;
+  ctx.players[2].score_units = 10;
+  ctx.players[3].score_units = 500;
+  ctx.players[3].status = PLAYER_STATUS_ELIMINATED;
+  MatchPlacement ranks[MAX_MATCH_PLAYERS];
+  match_final_placements(&ctx,ranks);
+  assert(ranks[0].rank==1 && ranks[1].rank==1 && ranks[2].rank==3);
+  assert(ranks[3].bring_home==0 && ranks[3].rank==0);
+  match_init(&ctx, 14);
+  assert(ctx.state==MATCH_STATE_LOBBY && ctx.player_count==0 && ctx.rounds_completed==0);
+  assert(!match_finish_round_announcement(&ctx,20,UINT64_MAX));
+  puts("[PASS] P13 cycle boundary, single commit, ranks and new room.");
+}
+
+static void test_p13_transfer_at_cycle_boundary(void) {
+  for (int old_round = 19; old_round <= 20; ++old_round) {
+    MatchContext ctx;
+    match_init(&ctx, 15);
+    ctx.main_user_id = 1;
+    ctx.main_generation = 1;
+    ctx.current_round = old_round;
+    ctx.cycle_completed = ctx.rounds_completed = old_round - 1;
+    ctx.player_count = 3;
+    for (int i = 0; i < 3; ++i) {
+      ctx.players[i].user_id = i + 1;
+      ctx.players[i].player_number = 10 + i;
+      ctx.players[i].score_units = 20;
+      ctx.players[i].status = PLAYER_STATUS_ACTIVE;
+      ctx.players[i].role = i ? ROLE_SUB : ROLE_MAIN;
+    }
+    match_setup_round_question(&ctx, old_round, "A");
+    assert(match_submit_round_answer_validated(&ctx,1,15,old_round,"B",
+                                                ctx.round_started_at,1)==ANSWER_ACK_OK);
+    assert(match_submit_round_answer_validated(&ctx,3,15,old_round,"A",
+                                                ctx.round_started_at,2)==ANSWER_ACK_OK);
+    assert(match_submit_round_answer_validated(&ctx,2,15,old_round,"A",
+                                                ctx.round_started_at,3)==ANSWER_ACK_OK);
+    assert(match_try_close_round(&ctx,old_round,ctx.round_started_at));
+    RoundEvaluationResult result;
+    assert(match_evaluate_and_commit_round(&ctx,&result)==0);
+    assert(match_terminal_reason(&ctx)==NULL);
+    assert(match_finish_round_announcement(&ctx,old_round,ctx.round_started_at));
+    assert(ctx.main_user_id==3 && ctx.main_generation==2);
+    assert(ctx.cycle_completed==0 && ctx.rounds_completed==old_round);
+    assert(ctx.players[2].score_units==40 && ctx.players[2].player_number==12);
+    assert(ctx.players[2].skip_count==1);
+  }
+  puts("[PASS] P13 MAIN transfer at cycle rounds 19 and 20.");
+}
+
 int main(void) {
   printf("=== Bắt đầu chạy test phòng chờ và trạng thái trận (P6.2, P6.3, "
          "P7.2, P7.3) ===\n");
   printf("=== Bắt đầu chạy test phòng chờ, câu hỏi, timer và nộp đáp án (P6.2 "
          "-> P7.4) ===\n");
+  test_lobby_countdown_v13();
   test_join_normal();
   test_join_duplicate();
   test_join_limit_100();
   test_score_initialization();
   test_lobby_updated_json();
+  test_maximum_roster_frames();
   test_player_leave();
   test_start_game();
   test_selection_flow_and_tie_break();
+  test_selection_retry_100();
   test_round_timer_deadlines();
   printf("=== TẤT CẢ TEST P6, P7.2 & P7.3 ĐÃ VƯỢT QUA THÀNH CÔNG! ===\n");
   test_answer_submit_and_ack_validation();
   printf("=== TẤT CẢ TEST P6 & P7 ĐÃ VƯỢT QUA THÀNH CÔNG! ===\n");
 
   printf("=== Bắt đầu chạy test bộ xử lý kết quả lượt thi P8.2 ===\n");
-  test_evaluate_main_correct();
-  test_evaluate_main_correct_and_wins();
-  test_evaluate_main_wrong_and_role_transfer();
-  test_evaluate_all_wrong_no_winner();
+  test_v13_scoring();
+  test_p12_skip_and_successor();
+  test_p13_cycle_and_ranking();
+  test_p13_transfer_at_cycle_boundary();
   printf("=== TẤT CẢ TEST P8.2 ĐÃ VƯỢT QUA THÀNH CÔNG! ===\n");
 
   printf("=== Bắt đầu chạy test chấm điểm nguyên tử P8.3 ===\n");

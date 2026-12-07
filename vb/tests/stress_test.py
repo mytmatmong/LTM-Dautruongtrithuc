@@ -1,124 +1,72 @@
+"""Measure concurrent TCP framing and session rejection, without starting a match."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 import socket
 import threading
 import time
-import sys
 
-SERVER_HOST = "127.0.0.1"
-SERVER_PORT = 8080
 
-class TestStats:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.success_count = 0
-        self.error_count = 0
-        self.errors = []
+REQUEST = b'{"type":"JOIN_LOBBY","session_id":"invalid_test_session"}\n'
 
-    def record_success(self):
-        with self.lock:
-            self.success_count += 1
 
-    def record_error(self, err_msg):
-        with self.lock:
-            self.error_count += 1
-            if len(self.errors) < 10:
-                self.errors.append(err_msg)
-
-def run_client_scenario(client_id, mode, stats):
-    """
-    mode:
-      - 'normal': kết nối, gửi PING\n, nhận PONG\n, ngắt kết nối bình thường.
-      - 'abrupt_disconnect': kết nối, gửi dở dang rồi đóng socket ngay lập tức (kiểm tra độ bền server).
-      - 'burst': gửi liên tiếp 3 tin nhắn kèm newline và kiểm tra đủ 3 phản hồi.
-    """
+def run_client(host, port, barrier, mode):
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(5.0)
-        s.connect((SERVER_HOST, SERVER_PORT))
+        with socket.create_connection((host, port), timeout=5) as client:
+            barrier.wait(timeout=10)
+            if mode == "abrupt_disconnect":
+                client.sendall(REQUEST[:-1])
+                return
+            count = 3 if mode == "burst" else 1
+            client.sendall(REQUEST * count)
+            with client.makefile("r", encoding="utf-8") as stream:
+                for _ in range(count):
+                    reply = json.loads(stream.readline())
+                    if (reply.get("type"), reply.get("status"), reply.get("error", {}).get("code")) != (
+                        "JOIN_LOBBY_RESULT", "error", "UNAUTHORIZED"
+                    ):
+                        raise RuntimeError(f"Unexpected lobby response: {reply}")
+    except Exception:
+        barrier.abort()
+        raise
 
-        if mode == 'normal':
-            msg = f"HELLO_FROM_CLIENT_{client_id}\n"
-            s.sendall(msg.encode('utf-8'))
-            data = s.recv(1024)
-            if b"PONG\n" in data:
-                stats.record_success()
-            else:
-                stats.record_error(f"Client {client_id}: Phản hồi không đúng: {data}")
-            s.close()
 
-        elif mode == 'burst':
-            for i in range(3):
-                s.sendall(f"BURST_MSG_{i}\n".encode('utf-8'))
-                data = s.recv(1024)
-                if b"PONG\n" not in data:
-                    stats.record_error(f"Client {client_id}: burst {i} fail")
-                    s.close()
-                    return
-            stats.record_success()
-            s.close()
+def run_batch(host, port, count, mode):
+    barrier = threading.Barrier(count)
+    started = time.monotonic()
+    errors = []
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        clients = [pool.submit(run_client, host, port, barrier, mode) for _ in range(count)]
+        for index, client in enumerate(clients, 1):
+            try:
+                client.result()
+            except Exception as error:
+                errors.append(f"Client {index}: {type(error).__name__}: {error}")
+    print(f"{mode}: {count - len(errors)}/{count} in {time.monotonic() - started:.2f}s")
+    for error in errors[:10]:
+        print(error)
+    return not errors
 
-        elif mode == 'abrupt_disconnect':
-            # Gửi dữ liệu dở dang (chưa có \n) rồi đóng socket đột ngột (RST/FIN)
-            s.sendall(b"PARTIAL_DATA_WITHOUT_NEWLINE")
-            time.sleep(0.05)
-            s.close()
-            # Kịch bản này thành công nếu không làm sập server
-            stats.record_success()
 
-    except Exception as e:
-        stats.record_error(f"Client {client_id} Exception: {e}")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stages", type=int, nargs="*", default=[2, 10, 25, 50, 100])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(os.getenv("ARENA_TEST_PORT", "8080")))
+    args = parser.parse_args()
+    if any(not 1 <= count <= 100 for count in args.stages):
+        parser.error("each stage must be between 1 and 100")
+    passed = True
+    for count in args.stages:
+        if not run_batch(args.host, args.port, count, "normal"):
+            passed = False
+            break
+    burst_ok = run_batch(args.host, args.port, 2, "burst")
+    disconnect_ok = run_batch(args.host, args.port, 5, "abrupt_disconnect")
+    recovery_ok = run_batch(args.host, args.port, 2, "normal")
+    return 0 if passed and burst_ok and disconnect_ok and recovery_ok else 1
 
-def run_batch_test(num_clients, mode='normal'):
-    print(f"\n==================================================")
-    print(f"[*] Bắt đầu kiểm thử tải với {num_clients} clients đồng thời (Kịch bản: '{mode}')...")
-    stats = TestStats()
-    threads = []
-
-    start_time = time.time()
-    for i in range(num_clients):
-        t = threading.Thread(target=run_client_scenario, args=(i + 1, mode, stats))
-        threads.append(t)
-        t.start()
-        # Giảm nghẽn syn flood bằng giãn cách cực nhỏ
-        time.sleep(0.005)
-
-    for t in threads:
-        t.join()
-
-    duration = time.time() - start_time
-    print(f"[+] Hoàn thành đợt test ({num_clients} clients) trong {duration:.2f} giây.")
-    print(f"    - Thành công: {stats.success_count}/{num_clients}")
-    print(f"    - Gặp lỗi: {stats.error_count}/{num_clients}")
-    if stats.errors:
-        print(f"    - Chi tiết lỗi quan sát được (tối đa 10):")
-        for err in stats.errors:
-            print(f"      * {err}")
-    
-    return stats.success_count == num_clients
 
 if __name__ == "__main__":
-    target_stages = [2, 10, 25, 50, 100]
-    if len(sys.argv) > 1:
-        target_stages = [int(x) for x in sys.argv[1:]]
-
-    all_passed = True
-    for stage in target_stages:
-        # Chạy kiểm thử bình thường
-        ok = run_batch_test(stage, mode='normal')
-        if not ok:
-            all_passed = False
-            print(f"[!] Dừng tăng tải do đợt {stage} clients xuất hiện lỗi.")
-            break
-        time.sleep(0.5)
-
-    # Thử nghiệm kịch bản client thoát đột ngột để kiểm tra checkpoint độ bền
-    print(f"\n[*] Kiểm thử độ bền: Client thoát bất ngờ / gửi dữ liệu dở dang...")
-    run_batch_test(5, mode='abrupt_disconnect')
-
-    # Kiểm tra lại server còn sống và phục vụ client bình thường sau sự cố không
-    print(f"\n[*] Kiểm tra xác nhận server vẫn tiếp tục hoạt động sau lỗi:")
-    ok_post = run_batch_test(2, mode='normal')
-    if ok_post:
-        print("[V] Server vẫn sống và phục vụ tốt sau khi client thoát bất ngờ!")
-    else:
-        print("[X] Server gặp sự cố sau khi client thoát bất ngờ!")
-
+    raise SystemExit(main())

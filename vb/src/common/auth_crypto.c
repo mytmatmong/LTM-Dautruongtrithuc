@@ -2,36 +2,57 @@
 #include "auth_crypto.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
+static int auth_random_bytes(unsigned char *bytes, size_t count) {
+#ifdef _WIN32
+    return BCryptGenRandom(NULL, bytes, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
+#else
+    FILE *stream = fopen("/dev/urandom", "rb");
+    if (!stream) return -1;
+    size_t read = fread(bytes, 1, count, stream);
+    fclose(stream);
+    return read == count ? 0 : -1;
+#endif
+}
+
+int auth_generate_session_token(char *out, size_t cap) {
+    static const char hex[] = "0123456789abcdef";
+    unsigned char bytes[16];
+    if (!out || cap < 38 || auth_random_bytes(bytes, sizeof(bytes)) != 0) return -1;
+    memcpy(out, "sess_", 5);
+    for (size_t i = 0; i < sizeof(bytes); ++i) {
+        out[5 + i*2] = hex[bytes[i] >> 4];
+        out[6 + i*2] = hex[bytes[i] & 15];
+    }
+    out[37] = '\0';
+    return 0;
+}
 
 #if defined(__linux__) || defined(__unix__)
 #include <crypt.h>
 
-static void generate_salt_string(char *salt_buf, size_t buf_len) {
+static int generate_salt_string(char *salt_buf) {
     static const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./";
-    static int seeded = 0;
-    if (!seeded) {
-        srand((unsigned int)(time(NULL) ^ 0x5a5a));
-        seeded = 1;
-    }
-
-    /* Định dạng SHA-256 crypt của Linux là: $5$salt$ */
-    strcpy(salt_buf, "$5$");
-    size_t pos = 3;
-    for (int i = 0; i < 16 && pos + 2 < buf_len; i++) {
-        salt_buf[pos++] = charset[rand() % (sizeof(charset) - 1)];
-    }
-    salt_buf[pos++] = '$';
-    salt_buf[pos] = '\0';
+    unsigned char bytes[16];
+    if (auth_random_bytes(bytes, sizeof(bytes)) != 0) return -1;
+    memcpy(salt_buf, "$5$", 3);
+    for (size_t i = 0; i < sizeof(bytes); ++i) salt_buf[3+i] = charset[bytes[i] & 63];
+    salt_buf[19] = '$';
+    salt_buf[20] = '\0';
+    return 0;
 }
 
 int auth_hash_password(const char *password, char *out_hash, size_t out_hash_len) {
     if (!password || !out_hash || out_hash_len == 0) return -1;
 
     char setting[32];
-    generate_salt_string(setting, sizeof(setting));
+    if (generate_salt_string(setting) != 0) return -1;
 
     struct crypt_data data;
     memset(&data, 0, sizeof(data));

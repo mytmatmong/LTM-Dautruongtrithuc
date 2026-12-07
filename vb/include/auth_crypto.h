@@ -24,5 +24,7 @@ int auth_hash_password(const char *password, char *out_hash, size_t out_hash_len
  */
 int auth_verify_password(const char *password, const char *stored_hash);
 
+int auth_generate_session_token(char *out, size_t cap);
+
 #endif /* AUTH_CRYPTO_H */
 

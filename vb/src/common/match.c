@@ -1,3 +1,4 @@
+#include "json_wire.h"
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -5,6 +6,7 @@
 #include "match.h"
 #include "net_framing.h"
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -18,11 +20,12 @@
 uint64_t match_get_server_time_ns(void) {
 #ifdef _WIN32
   LARGE_INTEGER freq, counter;
-  QueryPerformanceFrequency(&freq);
-  QueryPerformanceCounter(&counter);
-  if (freq.QuadPart == 0)
-    return (uint64_t)time(NULL) * 1000000000ULL;
-  return (uint64_t)((counter.QuadPart * 1000000000ULL) / freq.QuadPart);
+  if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+      !QueryPerformanceCounter(&counter))
+    return (uint64_t)GetTickCount64() * 1000000ULL;
+  uint64_t ticks = (uint64_t)counter.QuadPart;
+  uint64_t rate = (uint64_t)freq.QuadPart;
+  return (ticks / rate) * 1000000000ULL + (ticks % rate) * 1000000000ULL / rate;
 #else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -40,6 +43,30 @@ void match_init(MatchContext *ctx, int64_t match_id) {
   ctx->current_round = 0;
   ctx->main_user_id = -1;
   ctx->winner_user_id = -1;
+  ctx->number_rng = (uint32_t)(match_get_server_time_ns() ^ (uint64_t)match_id);
+  if (!ctx->number_rng) ctx->number_rng = 1;
+}
+
+static int draw_player_number(MatchContext *ctx) {
+  bool taken[MAX_MATCH_PLAYERS + 1] = {false};
+  int available[MAX_MATCH_PLAYERS];
+  for (int i = 0; i < ctx->player_count; ++i)
+    taken[ctx->players[i].player_number] = true;
+  unsigned count = 0;
+  for (int n = 1; n <= MAX_MATCH_PLAYERS; ++n)
+    if (!taken[n]) available[count++] = n;
+
+  /* Local PRNG is serialized by the match lock. Reject modulo bias. */
+  uint32_t random;
+  uint32_t limit = UINT32_MAX - UINT32_MAX % count;
+  do {
+    random = ctx->number_rng;
+    random ^= random << 13;
+    random ^= random >> 17;
+    random ^= random << 5;
+    ctx->number_rng = random;
+  } while (random > limit);
+  return available[(random - 1) % count];
 }
 
 JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
@@ -56,7 +83,7 @@ JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
   /* Kiểm tra xem người dùng đã tham gia phòng chưa (chặn người tham gia trùng)
    */
   for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == user_id) {
+    if (ctx->players[i].user_id == user_id || ctx->players[i].socket_fd == socket_fd) {
       return JOIN_LOBBY_ERR_ALREADY_JOINED;
     }
   }
@@ -81,6 +108,8 @@ JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
   p->skip_count = 0;
   p->joined_at = time(NULL);
 
+  p->player_number = draw_player_number(ctx);
+  if (!ctx->host_user_id) ctx->host_user_id = user_id;
   ctx->player_count++;
   return JOIN_LOBBY_OK;
 }
@@ -96,6 +125,15 @@ bool match_remove_player(MatchContext *ctx, int64_t user_id) {
         ctx->players[j] = ctx->players[j + 1];
       }
       ctx->player_count--;
+      if (ctx->state == MATCH_STATE_COUNTDOWN) ctx->countdown_invalidated = true;
+      if (ctx->state == MATCH_STATE_LOBBY || ctx->state == MATCH_STATE_COUNTDOWN) {
+        if (ctx->player_count == 0) {
+          ctx->host_user_id = 0;
+          ctx->host_policy_pending = false;
+        } else if (user_id == ctx->host_user_id) {
+          ctx->host_policy_pending = true;
+        }
+      }
       memset(&ctx->players[ctx->player_count], 0, sizeof(MatchPlayer));
       return true;
     }
@@ -108,9 +146,95 @@ void match_start_initialize_scores(MatchContext *ctx) {
     return;
   for (int i = 0; i < ctx->player_count; i++) {
     ctx->players[i].score_units =
-        INITIAL_SCORE_UNITS; /* 1000 units = 10 điểm */
+        INITIAL_SCORE_UNITS;
     ctx->players[i].status = PLAYER_STATUS_ACTIVE;
   }
+}
+
+const char *match_lobby_phase(const MatchContext *ctx) {
+  if (ctx->state == MATCH_STATE_LOBBY) return "WAITING";
+  if (ctx->state == MATCH_STATE_COUNTDOWN) return "COUNTDOWN";
+  return "IN_GAME";
+}
+
+static int member_index(const MatchContext *ctx, int64_t user_id) {
+  for (int i = 0; i < ctx->player_count; ++i)
+    if (ctx->players[i].user_id == user_id) return i;
+  return -1;
+}
+
+const MatchPlayer *match_lobby_member(const MatchContext *ctx, int64_t user_id,
+                                     int route, const char *token) {
+  int i = member_index(ctx, user_id);
+  if (i < 0) return NULL;
+  const MatchPlayer *player = &ctx->players[i];
+  return player->socket_fd == route && strcmp(player->session_token, token) == 0
+             ? player : NULL;
+}
+
+LobbyChangeResult match_set_ready(MatchContext *ctx, int64_t user_id,
+                                 bool ready, bool *changed) {
+  *changed = false;
+  int i = member_index(ctx, user_id);
+  if (i < 0) return LOBBY_CHANGE_NOT_MEMBER;
+  if (ctx->state != MATCH_STATE_LOBBY) return LOBBY_CHANGE_INVALID_STATE;
+  *changed = ctx->players[i].ready != ready;
+  ctx->players[i].ready = ready;
+  return LOBBY_CHANGE_OK;
+}
+
+LobbyChangeResult match_leave_lobby(MatchContext *ctx, int64_t user_id) {
+  if (member_index(ctx, user_id) < 0) return LOBBY_CHANGE_NOT_MEMBER;
+  if (ctx->state != MATCH_STATE_LOBBY) return LOBBY_CHANGE_INVALID_STATE;
+  if (ctx->host_user_id == user_id && ctx->player_count > 1)
+    return LOBBY_CHANGE_HOST_PENDING;
+  match_remove_player(ctx, user_id);
+  return LOBBY_CHANGE_OK;
+}
+
+static StartGameResult countdown_requirements(const MatchContext *ctx,
+                                               int64_t user_id) {
+  if (member_index(ctx, user_id) < 0) return START_GAME_ERR_NOT_IN_LOBBY;
+  if (ctx->host_policy_pending) return START_GAME_ERR_HOST_PENDING;
+  if (ctx->host_user_id != user_id) return START_GAME_ERR_UNAUTHORIZED;
+  if (ctx->player_count < 2) return START_GAME_ERR_NOT_ENOUGH_PLAYERS;
+  if (ctx->player_count > MAX_MATCH_PLAYERS) return START_GAME_ERR_INVALID_STATE;
+  bool seen[MAX_MATCH_PLAYERS + 1] = {false};
+  for (int i = 0; i < ctx->player_count; ++i) {
+    const MatchPlayer *p = &ctx->players[i];
+    int number = p->player_number;
+    if (!p->ready) return START_GAME_ERR_NOT_READY;
+    if (p->status != PLAYER_STATUS_LOBBY || number < 1 ||
+        number > MAX_MATCH_PLAYERS || seen[number])
+      return START_GAME_ERR_INVALID_STATE;
+    seen[number] = true;
+  }
+  return START_GAME_OK;
+}
+
+StartGameResult match_begin_countdown(MatchContext *ctx, int64_t user_id,
+                                      uint64_t now_ms) {
+  if (ctx->state != MATCH_STATE_LOBBY) return START_GAME_ERR_INVALID_STATE;
+  StartGameResult result = countdown_requirements(ctx, user_id);
+  if (result != START_GAME_OK) return result;
+  ++ctx->countdown_id;
+  ctx->countdown_deadline_ms = now_ms + LOBBY_COUNTDOWN_MS;
+  ctx->countdown_invalidated = false;
+  ctx->state = MATCH_STATE_COUNTDOWN;
+  return START_GAME_OK;
+}
+
+StartGameResult match_finish_countdown(MatchContext *ctx, uint64_t id,
+                                       uint64_t now_ms) {
+  if (ctx->state != MATCH_STATE_COUNTDOWN || id != ctx->countdown_id ||
+      now_ms < ctx->countdown_deadline_ms) return START_GAME_ERR_INVALID_STATE;
+  StartGameResult result = ctx->countdown_invalidated ? START_GAME_ERR_INVALID_STATE :
+                            countdown_requirements(ctx, ctx->host_user_id);
+  ctx->state = MATCH_STATE_LOBBY;
+  ctx->countdown_deadline_ms = 0;
+  if (ctx->player_count == 0) ctx->host_user_id = 0;
+  if (result != START_GAME_OK) return result;
+  return match_start_game(ctx, ctx->host_user_id);
 }
 
 int match_build_lobby_updated(const MatchContext *ctx, char *out_buf,
@@ -120,17 +244,23 @@ int match_build_lobby_updated(const MatchContext *ctx, char *out_buf,
 
   int written = snprintf(out_buf, out_size,
                          "{\"type\":\"LOBBY_UPDATED\",\"match_id\":%ld,"
-                         "\"player_count\":%d,\"players\":[",
-                         (long)ctx->match_id, ctx->player_count);
+                         "\"player_count\":%d,\"phase\":\"%s\",\"host_user_id\":%" PRId64 ",\"players\":[",
+                         (long)ctx->match_id, ctx->player_count,
+                         match_lobby_phase(ctx), ctx->host_policy_pending ? 0 : ctx->host_user_id);
 
   if (written < 0 || (size_t)written >= out_size)
     return -1;
 
   for (int i = 0; i < ctx->player_count; i++) {
+    char escaped_name[USERNAME_MAX_LEN * 6 + 1];
+    if (!json_escape(ctx->players[i].username, escaped_name, sizeof(escaped_name))) return -1;
     int n =
         snprintf(out_buf + written, out_size - written,
-                 "%s{\"user_id\":%ld,\"username\":\"%s\"}", (i > 0 ? "," : ""),
-                 (long)ctx->players[i].user_id, ctx->players[i].username);
+                 "%s{\"user_id\":%" PRId64 ",\"username\":\"%s\",\"ready\":%s,\"is_host\":%s,\"player_number\":%d}",
+                 (i > 0 ? "," : ""), ctx->players[i].user_id, escaped_name,
+                 ctx->players[i].ready ? "true" : "false",
+                 !ctx->host_policy_pending && ctx->players[i].user_id == ctx->host_user_id ? "true" : "false",
+                 ctx->players[i].player_number);
 
     if (n < 0 || (size_t)(written + n) >= out_size)
       return -1;
@@ -199,16 +329,16 @@ StartGameResult match_start_game(MatchContext *ctx, int64_t requester_user_id) {
   }
 
   /* Quyền host: Người đầu tiên tham gia phòng chờ (players[0]) */
-  if (ctx->players[0].user_id != requester_user_id) {
+  if (ctx->host_user_id != requester_user_id) {
     return START_GAME_ERR_UNAUTHORIZED;
   }
 
-  /* Khởi tạo 10 điểm (1000 score units) cho tất cả người chơi */
+  /* Khởi tạo điểm cho tất cả người chơi. */
   match_start_initialize_scores(ctx);
 
   /* Chuyển trạng thái trận sang SELECTING_MAIN (chọn người chơi chính) */
   ctx->state = MATCH_STATE_SELECTING_MAIN;
-  ctx->current_round = 1;
+  ctx->current_round = 0;
 
   return START_GAME_OK;
 }
@@ -221,7 +351,7 @@ int match_build_game_started(const MatchContext *ctx, char *out_buf,
   return snprintf(
       out_buf, out_size,
       "{\"type\":\"GAME_STARTED\",\"match_id\":%ld,\"player_count\":%d,"
-      "\"state\":\"SELECTING_MAIN\",\"initial_score\":10}\n",
+      "\"state\":\"SELECTING_MAIN\",\"initial_score\":0}\n",
       (long)ctx->match_id, ctx->player_count);
 }
 
@@ -234,7 +364,7 @@ int match_build_start_game_result(StartGameResult res, char *out_buf,
     return snprintf(
         out_buf, out_size,
         "{\"type\":\"START_GAME_RESULT\",\"status\":\"ok\",\"payload\":{"
-        "\"message\":\"Bắt đầu trận đấu thành công\"}}\n");
+        "\"phase\":\"COUNTDOWN\"}}\n");
   }
 
   const char *err_code = "UNKNOWN_ERROR";
@@ -253,6 +383,14 @@ int match_build_start_game_result(StartGameResult res, char *out_buf,
     err_code = "NOT_ENOUGH_PLAYERS";
     err_msg = "Cần tối thiểu 2 người chơi để bắt đầu trận đấu";
     break;
+  case START_GAME_ERR_HOST_PENDING:
+    err_code = "HOST_POLICY_PENDING";
+    err_msg = "Host succession policy is pending";
+    break;
+  case START_GAME_ERR_NOT_READY:
+    err_code = "NOT_READY";
+    err_msg = "All players must be ready";
+    break;
   case START_GAME_ERR_INVALID_STATE:
     err_code = "INVALID_STATE";
     err_msg = "Trận đấu không ở trạng thái phòng chờ";
@@ -267,156 +405,94 @@ int match_build_start_game_result(StartGameResult res, char *out_buf,
                   err_code, err_msg);
 }
 
-void match_setup_selection_question(MatchContext *ctx, int64_t question_id,
-                                    const char *correct_choice,
-                                    int timeout_seconds) {
-  if (!ctx)
-    return;
+bool match_setup_selection_question(MatchContext *ctx, int64_t question_id,
+                                    char correct_choice, unsigned option_mask,
+                                    uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_SELECTING_MAIN || ctx->selection_deadline_ns ||
+      question_id <= ctx->selection_question_id || correct_choice < 'A' ||
+      correct_choice > 'D' || !(option_mask & (1u << (correct_choice - 'A'))))
+    return false;
   ctx->selection_question_id = question_id;
-  strncpy(ctx->selection_correct_choice, correct_choice ? correct_choice : "",
-          sizeof(ctx->selection_correct_choice) - 1);
-  ctx->selection_correct_choice[sizeof(ctx->selection_correct_choice) - 1] =
-      '\0';
+  ++ctx->selection_attempt;
+  ctx->selection_started_ns = now_ns;
+  ctx->selection_deadline_ns = now_ns + MAIN_SELECTION_NS;
+  ctx->selection_option_mask = option_mask;
+  ctx->selection_correct_choice[0] = correct_choice;
+  ctx->selection_correct_choice[1] = '\0';
   ctx->selection_answer_count = 0;
   memset(ctx->selection_answers, 0, sizeof(ctx->selection_answers));
-
-  time_t now = time(NULL);
-  ctx->round_started_at = now;
-  ctx->round_deadline = now + timeout_seconds;
+  return true;
 }
 
 SelectionAnswerResult match_submit_selection_answer(MatchContext *ctx,
-                                                    int64_t user_id,
-                                                    const char *choice,
-                                                    uint64_t server_time_ns) {
-  if (!ctx || !choice)
-    return SELECTION_ANS_ERR_INVALID_CHOICE;
-
-  if (ctx->state != MATCH_STATE_SELECTING_MAIN) {
-    return SELECTION_ANS_ERR_INVALID_STATE;
-  }
-
-  /* Kiểm tra hạn chót dựa trên đồng hồ server */
-  if (time(NULL) > ctx->round_deadline) {
+    int64_t user_id, uint64_t match_id, uint64_t attempt, uint64_t question_id,
+    const char *choice, uint64_t arrival_ns, uint64_t sequence) {
+  if (match_id != (uint64_t)ctx->match_id) return SELECTION_ANS_ERR_WRONG_MATCH;
+  if (attempt != ctx->selection_attempt) return SELECTION_ANS_ERR_STALE_SELECTION;
+  if (question_id != (uint64_t)ctx->selection_question_id)
+    return SELECTION_ANS_ERR_WRONG_QUESTION;
+  if (ctx->selection_deadline_ns && arrival_ns >= ctx->selection_deadline_ns)
     return SELECTION_ANS_ERR_TIMEOUT;
-  }
-
-  /* Kiểm tra định dạng choice (chỉ nhận A, B, C, D) */
-  if (strlen(choice) != 1) {
-    return SELECTION_ANS_ERR_INVALID_CHOICE;
-  }
-  char ch = (char)toupper((unsigned char)choice[0]);
-  if (ch < 'A' || ch > 'D') {
-    return SELECTION_ANS_ERR_INVALID_CHOICE;
-  }
-
-  /* Xác minh người chơi có thuộc trận đấu không */
-  bool in_match = false;
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == user_id &&
-        ctx->players[i].status == PLAYER_STATUS_ACTIVE) {
-      in_match = true;
-      break;
-    }
-  }
-  if (!in_match) {
-    return SELECTION_ANS_ERR_NOT_IN_MATCH;
-  }
-
-  /* Kiểm tra xem người chơi đã nộp đáp án chưa (chỉ nhận 1 lần nộp hợp lệ đầu
-   * tiên) */
-  for (int i = 0; i < ctx->selection_answer_count; i++) {
-    if (ctx->selection_answers[i].user_id == user_id &&
-        ctx->selection_answers[i].answered) {
-      return SELECTION_ANS_ERR_ALREADY_SUBMITTED;
-    }
-  }
-
-  if (ctx->selection_answer_count >= MAX_MATCH_PLAYERS) {
+  if (ctx->state != MATCH_STATE_SELECTING_MAIN || !ctx->selection_deadline_ns ||
+      arrival_ns < ctx->selection_started_ns || !sequence)
     return SELECTION_ANS_ERR_INVALID_STATE;
-  }
 
-  SelectionAnswerRecord *rec =
-      &ctx->selection_answers[ctx->selection_answer_count++];
+  int index = member_index(ctx, user_id);
+  if (index < 0 || ctx->players[index].status != PLAYER_STATUS_ACTIVE)
+    return SELECTION_ANS_ERR_NOT_IN_MATCH;
+  if (!choice || strlen(choice) != 1) return SELECTION_ANS_ERR_INVALID_CHOICE;
+  int ch = toupper((unsigned char)choice[0]);
+  if (ch < 'A' || ch > 'D' || !(ctx->selection_option_mask & (1u << (ch - 'A'))))
+    return SELECTION_ANS_ERR_INVALID_CHOICE;
+
+  for (int i = 0; i < ctx->selection_answer_count; i++)
+    if (ctx->selection_answers[i].user_id == user_id)
+      return SELECTION_ANS_ERR_ALREADY_SUBMITTED;
+  if (ctx->selection_answer_count >= MAX_MATCH_PLAYERS)
+    return SELECTION_ANS_ERR_INVALID_STATE;
+
+  SelectionAnswerRecord *rec = &ctx->selection_answers[ctx->selection_answer_count++];
   rec->user_id = user_id;
-  rec->choice[0] = ch;
-  rec->choice[1] = '\0';
-  rec->server_time_ns = server_time_ns;
+  rec->choice[0] = (char)ch;
+  rec->server_time_ns = arrival_ns;
+  rec->reception_sequence = sequence;
   rec->answered = true;
-  rec->is_correct =
-      (ch == (char)toupper((unsigned char)ctx->selection_correct_choice[0]));
-
+  rec->is_correct = ch == ctx->selection_correct_choice[0];
   return SELECTION_ANS_OK;
 }
 
-int64_t match_evaluate_selection(MatchContext *ctx) {
-  if (!ctx || ctx->player_count == 0)
+int64_t match_evaluate_selection(MatchContext *ctx, uint64_t attempt, uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_SELECTING_MAIN || attempt != ctx->selection_attempt ||
+      !ctx->selection_deadline_ns || now_ns < ctx->selection_deadline_ns)
     return -1;
 
-  int best_idx = -1;
-  uint64_t earliest_ns = 0;
-  int64_t best_uid = -1;
-
-  /*
-   * Tiêu chí chọn người chơi chính:
-   * 1. Phải trả lời ĐÚNG (is_correct == true).
-   * 2. Thời điểm nhận câu trả lời server_time_ns nhỏ nhất (sớm nhất).
-   * 3. Quy tắc Tie-break nếu server_time_ns bằng nhau:
-   *    - Ưu tiên người chơi có user_id nhỏ hơn (hoặc gia nhập phòng trước).
-   */
-  for (int i = 0; i < ctx->selection_answer_count; i++) {
-    SelectionAnswerRecord *rec = &ctx->selection_answers[i];
-    if (!rec->answered || !rec->is_correct)
-      continue;
-
-    if (best_idx == -1) {
-      best_idx = i;
-      earliest_ns = rec->server_time_ns;
-      best_uid = rec->user_id;
-    } else {
-      if (rec->server_time_ns < earliest_ns) {
-        best_idx = i;
-        earliest_ns = rec->server_time_ns;
-        best_uid = rec->user_id;
-      } else if (rec->server_time_ns == earliest_ns) {
-        /* Tie-break: user_id nhỏ hơn ưu tiên hơn */
-        if (rec->user_id < best_uid) {
-          best_idx = i;
-          earliest_ns = rec->server_time_ns;
-          best_uid = rec->user_id;
-        }
-      }
-    }
+  const SelectionAnswerRecord *best = NULL;
+  for (int i = 0; i < ctx->selection_answer_count; ++i) {
+    const SelectionAnswerRecord *answer = &ctx->selection_answers[i];
+    if (answer->answered && answer->is_correct &&
+        (!best || answer->reception_sequence < best->reception_sequence))
+      best = answer;
   }
-
-  int64_t chosen_main_id = -1;
-  if (best_idx != -1) {
-    chosen_main_id = ctx->selection_answers[best_idx].user_id;
-  } else {
-    /*
-     * Trường hợp dự phòng nếu không ai trả lời đúng:
-     * Chọn người trả lời hợp lệ đầu tiên, hoặc người tạo phòng players[0].
-     */
-    if (ctx->selection_answer_count > 0) {
-      chosen_main_id = ctx->selection_answers[0].user_id;
-    } else {
-      chosen_main_id = ctx->players[0].user_id;
-    }
+  if (!best) {
+    ctx->selection_deadline_ns = 0;
+    return 0;
   }
+  ctx->main_user_id = best->user_id;
+  for (int i = 0; i < ctx->player_count; ++i)
+    ctx->players[i].role = ctx->players[i].user_id == best->user_id ? ROLE_MAIN : ROLE_SUB;
+  ctx->players[member_index(ctx, best->user_id)].skip_count = 1;
+  ctx->main_generation = 1;
+  ctx->announcement_deadline_ns = now_ns + MAIN_ANNOUNCEMENT_NS;
+  ctx->state = MATCH_STATE_ANNOUNCING_MAIN;
+  return best->user_id;
+}
 
-  ctx->main_user_id = chosen_main_id;
-
-  /* Phân bổ vai trò trong RAM */
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == chosen_main_id) {
-      ctx->players[i].role = ROLE_MAIN;
-    } else {
-      ctx->players[i].role = ROLE_SUB;
-    }
-  }
-
-  ctx->state = MATCH_STATE_ROUND_ACTIVE;
-  return chosen_main_id;
+bool match_finish_announcement(MatchContext *ctx, uint64_t attempt, uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_ANNOUNCING_MAIN || attempt != ctx->selection_attempt ||
+      now_ns < ctx->announcement_deadline_ns)
+    return false;
+  ctx->state = MATCH_STATE_STARTING_ROUND;
+  return true;
 }
 
 int match_build_selection_question(const MatchContext *ctx, const char *content,
@@ -427,12 +503,17 @@ int match_build_selection_question(const MatchContext *ctx, const char *content,
     return -1;
 
   /* Bảo đảm không gửi correct_choice xuống client */
+  char escaped_content[512 * 6 + 1];
+  const char *options = options_json ? options_json : "{}";
+  if (strchr(options, '\n') || strchr(options, '\r') ||
+      !json_wire_object(options) ||
+      !json_escape(content, escaped_content, sizeof(escaped_content))) return -1;
   return snprintf(out_buf, out_size,
-                  "{\"type\":\"SELECTION_QUESTION\",\"match_id\":%ld,"
-                  "\"payload\":{\"question_id\":%ld,\"content\":\"%s\","
+                  "{\"type\":\"SELECTION_QUESTION\",\"match_id\":%" PRId64 ","
+                  "\"payload\":{\"selection_attempt\":%" PRIu64 ",\"question_id\":%" PRId64 ",\"content\":\"%s\","
                   "\"options\":%s,\"timeout_seconds\":%d}}\n",
-                  (long)ctx->match_id, (long)ctx->selection_question_id,
-                  content, options_json ? options_json : "{}", timeout_seconds);
+                  ctx->match_id, ctx->selection_attempt, ctx->selection_question_id,
+                  escaped_content, options, timeout_seconds);
 }
 
 int match_build_selection_answer_result(SelectionAnswerResult res,
@@ -466,6 +547,12 @@ int match_build_selection_answer_result(SelectionAnswerResult res,
     err_code = "TIMEOUT";
     err_msg = "Đã hết thời gian nộp đáp án";
     break;
+  case SELECTION_ANS_ERR_WRONG_MATCH:
+    err_code = "WRONG_MATCH"; err_msg = "Wrong match"; break;
+  case SELECTION_ANS_ERR_STALE_SELECTION:
+    err_code = "STALE_SELECTION"; err_msg = "Wrong selection attempt"; break;
+  case SELECTION_ANS_ERR_WRONG_QUESTION:
+    err_code = "WRONG_QUESTION"; err_msg = "Wrong selection question"; break;
   case SELECTION_ANS_ERR_INVALID_CHOICE:
     err_code = "INVALID_CHOICE";
     err_msg = "Lựa chọn đáp án không hợp lệ (chỉ nhận A, B, C, D)";
@@ -485,18 +572,32 @@ int match_build_role_assigned(const MatchContext *ctx, char *out_buf,
   if (!ctx || !out_buf || out_size == 0)
     return -1;
 
-  const char *main_username = "unknown";
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == ctx->main_user_id) {
-      main_username = ctx->players[i].username;
-      break;
-    }
+  int index = member_index(ctx, ctx->main_user_id);
+  if (index < 0) return -1;
+  const MatchPlayer *main = &ctx->players[index];
+  char escaped_name[USERNAME_MAX_LEN * 6 + 1];
+  if (!json_escape(main->username, escaped_name, sizeof(escaped_name))) return -1;
+  int used = snprintf(out_buf, out_size,
+      "{\"type\":\"ROLE_ASSIGNED\",\"match_id\":%" PRId64 ",\"payload\":{"
+      "\"main_user_id\":%" PRId64 ",\"main_username\":\"%s\",\"player_number\":%d,"
+      "\"selection_attempt\":%" PRIu64 ",\"question_id\":%" PRId64
+      ",\"announcement_seconds\":5,\"skip_remaining\":%d,\"player_count\":%d,\"players\":[",
+      ctx->match_id, ctx->main_user_id, escaped_name, main->player_number,
+      ctx->selection_attempt, ctx->selection_question_id, main->skip_count, ctx->player_count);
+  if (used < 0 || (size_t)used >= out_size) return -1;
+  for (int i = 0; i < ctx->player_count; ++i) {
+    const MatchPlayer *player = &ctx->players[i];
+    int length = snprintf(out_buf + used, out_size - (size_t)used,
+        "%s{\"user_id\":%" PRId64 ",\"player_number\":%d,\"role\":\"%s\","
+        "\"score_units\":%" PRId32 "}", i ? "," : "",
+        player->user_id, player->player_number,
+        player->role == ROLE_MAIN ? "MAIN" : "SUB", player->score_units);
+    if (length < 0 || (size_t)length >= out_size - (size_t)used) return -1;
+    used += length;
   }
-
-  return snprintf(out_buf, out_size,
-                  "{\"type\":\"ROLE_ASSIGNED\",\"match_id\":%ld,\"payload\":{"
-                  "\"main_user_id\":%ld,\"main_username\":\"%s\"}}\n",
-                  (long)ctx->match_id, (long)ctx->main_user_id, main_username);
+  int closing = snprintf(out_buf + used, out_size - (size_t)used, "]}}\n");
+  if (closing < 0 || (size_t)closing >= out_size - (size_t)used) return -1;
+  return used + closing;
 }
 
 void match_setup_round_question(MatchContext *ctx, int64_t question_id,
@@ -512,34 +613,34 @@ void match_setup_round_question(MatchContext *ctx, int64_t question_id,
   ctx->round_closed = false;
   ctx->round_evaluated = false;
 
-  time_t now = time(NULL);
-  ctx->round_started_at = now;
-  ctx->sub_deadline = now + TIMEOUT_SUB_SECONDS;   /* 30s cho người phụ */
-  ctx->main_deadline = now + TIMEOUT_MAIN_SECONDS; /* 60s cho người chính */
-  ctx->round_deadline = ctx->main_deadline;
+  ctx->round_started_at = match_get_server_time_ns();
+  ctx->sub_deadline = ctx->round_started_at + TIMEOUT_SUB_SECONDS * SECOND_NS;
+  ctx->main_deadline = ctx->round_started_at + TIMEOUT_MAIN_SECONDS * SECOND_NS;
+  ctx->round_option_mask = 15;
+  ctx->round_skipped = false;
   ctx->state = MATCH_STATE_ROUND_ACTIVE;
 }
 
 bool match_is_player_timed_out(const MatchContext *ctx, int64_t user_id,
-                               time_t current_server_time) {
-  if (!ctx)
-    return true;
+                               uint64_t received_ns) {
+  return !ctx || received_ns >= (user_id == ctx->main_user_id ?
+                                  ctx->main_deadline : ctx->sub_deadline);
+}
 
-  /* Xác định vai trò của người chơi */
-  PlayerRole role = ROLE_NONE;
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == user_id) {
-      role = ctx->players[i].role;
-      break;
-    }
+bool match_try_close_round(MatchContext *ctx, int round_id, uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_ROUND_ACTIVE || ctx->current_round != round_id)
+    return false;
+  for (int i = 0; i < ctx->player_count; ++i) {
+    const MatchPlayer *p = &ctx->players[i];
+    if (p->status != PLAYER_STATUS_ACTIVE ||
+        match_is_player_timed_out(ctx, p->user_id, now_ns)) continue;
+    bool answered = p->user_id == ctx->main_user_id && ctx->round_skipped;
+    for (int j = 0; j < ctx->round_answer_count; ++j)
+      if (ctx->round_answers[j].user_id == p->user_id) answered = true;
+    if (!answered) return false;
   }
-
-  if (role == ROLE_MAIN) {
-    return current_server_time > ctx->main_deadline;
-  } else {
-    /* Mặc định người phụ hoặc chưa phân vai: áp dụng hạn chót 30s */
-    return current_server_time > ctx->sub_deadline;
-  }
+  match_close_round(ctx);
+  return true;
 }
 
 void match_close_round(MatchContext *ctx) {
@@ -551,7 +652,7 @@ void match_close_round(MatchContext *ctx) {
 
 AnswerSubmitResult match_submit_round_answer_validated(
     MatchContext *ctx, int64_t user_id, int64_t match_id, int round_id,
-    const char *choice, time_t current_server_time, uint64_t server_time_ns) {
+    const char *choice, uint64_t received_ns, uint64_t reception_sequence) {
   if (!ctx || !choice)
     return ANSWER_ACK_ERR_INVALID_CHOICE;
 
@@ -566,11 +667,6 @@ AnswerSubmitResult match_submit_round_answer_validated(
   /* 3. Kiểm tra round_id khớp với lượt thi hiện tại */
   if (round_id != ctx->current_round)
     return ANSWER_ACK_ERR_INVALID_ROUND;
-
-  /* 4. Kiểm tra trạng thái trận đấu: phải là ROUND_ACTIVE và round chưa bị chốt */
-  if (ctx->state != MATCH_STATE_ROUND_ACTIVE || ctx->round_closed) {
-    return ANSWER_ACK_ERR_INVALID_STATE;
-  }
 
   /* 5. Kiểm tra người chơi và vai trò (phải là MAIN hoặc SUB, và ACTIVE) */
   bool in_match = false;
@@ -591,19 +687,23 @@ AnswerSubmitResult match_submit_round_answer_validated(
     return ANSWER_ACK_ERR_INVALID_ROLE;
   }
 
-  /* 6. Kiểm tra hạn giờ theo vai trò (SUB: 30s, MAIN: 60s) */
-  if (match_is_player_timed_out(ctx, user_id, current_server_time)) {
+  if (ctx->main_deadline && match_is_player_timed_out(ctx, user_id, received_ns)) {
     return ANSWER_ACK_ERR_TIMEOUT;
   }
+  if (ctx->state != MATCH_STATE_ROUND_ACTIVE || ctx->round_closed ||
+      received_ns < ctx->round_started_at) return ANSWER_ACK_ERR_INVALID_STATE;
 
   /* 7. Kiểm tra định dạng lựa chọn (chỉ nhận A, B, C, D) */
   if (strlen(choice) != 1) {
     return ANSWER_ACK_ERR_INVALID_CHOICE;
   }
   char ch = (char)toupper((unsigned char)choice[0]);
-  if (ch < 'A' || ch > 'D') {
+  if (ch < 'A' || ch > 'D' || !(ctx->round_option_mask & (1u << (ch - 'A')))) {
     return ANSWER_ACK_ERR_INVALID_CHOICE;
   }
+
+  if (user_id == ctx->main_user_id && ctx->round_skipped)
+    return ANSWER_ACK_ERR_ALREADY_SUBMITTED;
 
   /* 8. Kiểm tra xem người chơi đã nộp đáp án trong lượt này chưa (chỉ nhận 1 lần nộp hợp lệ) */
   for (int i = 0; i < ctx->round_answer_count; i++) {
@@ -622,7 +722,8 @@ AnswerSubmitResult match_submit_round_answer_validated(
   rec->user_id = user_id;
   rec->choice[0] = ch;
   rec->choice[1] = '\0';
-  rec->server_time_ns = server_time_ns;
+  rec->server_time_ns = received_ns;
+  rec->reception_sequence = reception_sequence;
   rec->answered = true;
   rec->is_correct =
       (ch == (char)toupper((unsigned char)ctx->round_correct_choice[0]));
@@ -630,16 +731,65 @@ AnswerSubmitResult match_submit_round_answer_validated(
   return ANSWER_ACK_OK;
 }
 
-int match_build_answer_ack(AnswerSubmitResult res, int round_id, char *out_buf,
+AnswerSubmitResult match_submit_skip(MatchContext *ctx, int64_t uid,
+    int64_t match_id, int round_id, uint64_t received_ns) {
+  if (match_id != ctx->match_id) return ANSWER_ACK_ERR_INVALID_MATCH;
+  if (round_id != ctx->current_round) return ANSWER_ACK_ERR_INVALID_ROUND;
+  int index = member_index(ctx, uid);
+  if (index < 0 || ctx->players[index].status != PLAYER_STATUS_ACTIVE)
+    return ANSWER_ACK_ERR_UNAUTHORIZED;
+  if (uid != ctx->main_user_id || ctx->players[index].role != ROLE_MAIN)
+    return ANSWER_ACK_ERR_INVALID_ROLE;
+  if (ctx->main_deadline && received_ns >= ctx->main_deadline)
+    return ANSWER_ACK_ERR_TIMEOUT;
+  if (ctx->state != MATCH_STATE_ROUND_ACTIVE || received_ns < ctx->round_started_at)
+    return ANSWER_ACK_ERR_INVALID_STATE;
+  if (!ctx->players[index].skip_count || ctx->round_skipped)
+    return ANSWER_ACK_ERR_SKIP_USED;
+  for (int i = 0; i < ctx->round_answer_count; ++i)
+    if (ctx->round_answers[i].user_id == uid) return ANSWER_ACK_ERR_ALREADY_SUBMITTED;
+  /* Reserve the choice now. Consume the durable right only after round commit. */
+  ctx->round_skipped = true;
+  return ANSWER_ACK_OK;
+}
+
+bool match_finish_round_announcement(MatchContext *ctx, int round_id, uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_ROUND_ANNOUNCING || round_id != ctx->current_round ||
+      now_ns < ctx->result_deadline) return false;
+  int index = member_index(ctx, ctx->pending_main_id);
+  if (ctx->main_user_id < 0 && index >= 0 &&
+      ctx->players[index].status == PLAYER_STATUS_ACTIVE) {
+    ctx->main_user_id = ctx->pending_main_id;
+    ctx->players[index].role = ROLE_MAIN;
+    ctx->players[index].skip_count = 1;
+    ++ctx->main_generation;
+    ctx->cycle_completed = 0;
+    ctx->announcement_deadline_ns = now_ns + MAIN_ANNOUNCEMENT_NS;
+    ctx->state = ctx->pending_end ? MATCH_STATE_ROUND_HANDOFF : MATCH_STATE_ANNOUNCING_SUCCESSOR;
+  } else {
+    ctx->state = MATCH_STATE_ROUND_HANDOFF;
+  }
+  return true;
+}
+
+bool match_finish_successor_announcement(MatchContext *ctx, uint64_t generation, uint64_t now_ns) {
+  if (ctx->state != MATCH_STATE_ANNOUNCING_SUCCESSOR || generation != ctx->main_generation ||
+      now_ns < ctx->announcement_deadline_ns) return false;
+  ctx->state = MATCH_STATE_ROUND_HANDOFF;
+  return true;
+}
+
+static int build_action_ack(AnswerSubmitResult res, int round_id, bool skip, char *out_buf,
                            size_t out_size) {
   if (!out_buf || out_size == 0)
     return -1;
 
+  const char *type = skip ? "SKIP_RESULT" : "ANSWER_ACK";
   if (res == ANSWER_ACK_OK) {
     return snprintf(out_buf, out_size,
-                    "{\"type\":\"ANSWER_ACK\",\"status\":\"ok\","
-                    "\"payload\":{\"round_id\":%d,\"accepted\":true}}\n",
-                    round_id);
+                    "{\"type\":\"%s\",\"status\":\"ok\","
+                    "\"payload\":{\"round_id\":%d,\"accepted\":true%s}}\n",
+                    type, round_id, skip ? ",\"skip_remaining\":0" : "");
   }
 
   const char *err_code = "UNKNOWN_ERROR";
@@ -669,6 +819,10 @@ int match_build_answer_ack(AnswerSubmitResult res, int round_id, char *out_buf,
     err_code = "ALREADY_SUBMITTED";
     err_msg = "Bạn đã gửi đáp án trong lượt này rồi (chỉ được gửi tối đa 1 lần)";
     break;
+  case ANSWER_ACK_ERR_SKIP_USED:
+    err_code = "SKIP_USED";
+    err_msg = "Skip already used";
+    break;
   case ANSWER_ACK_ERR_TIMEOUT:
     err_code = "TIMEOUT";
     err_msg = "Đáp án đến muộn (đã quá thời hạn quy định)";
@@ -682,9 +836,17 @@ int match_build_answer_ack(AnswerSubmitResult res, int round_id, char *out_buf,
   }
 
   return snprintf(out_buf, out_size,
-                  "{\"type\":\"ANSWER_ACK\",\"status\":\"error\","
+                  "{\"type\":\"%s\",\"status\":\"error\","
                   "\"error\":{\"code\":\"%s\",\"message\":\"%s\"}}\n",
-                  err_code, err_msg);
+                  type, err_code, err_msg);
+}
+
+int match_build_answer_ack(AnswerSubmitResult res, int round_id, char *out_buf, size_t out_size) {
+  return build_action_ack(res, round_id, false, out_buf, out_size);
+}
+
+int match_build_skip_result(AnswerSubmitResult res, int round_id, char *out_buf, size_t out_size) {
+  return build_action_ack(res, round_id, true, out_buf, out_size);
 }
 
 int match_build_round_started(const MatchContext *ctx, int round_id,
@@ -695,247 +857,142 @@ int match_build_round_started(const MatchContext *ctx, int round_id,
     return -1;
 
   /* Tuyệt đối không gửi đáp án đúng round_correct_choice tới client */
+  char escaped_content[512 * 6 + 1];
+  const char *options = options_json ? options_json : "{}";
+  if (strchr(options, '\n') || strchr(options, '\r') ||
+      !json_wire_object(options) ||
+      !json_escape(content, escaped_content, sizeof(escaped_content))) return -1;
+  int main_index = member_index(ctx, ctx->main_user_id);
   return snprintf(
       out_buf, out_size,
       "{\"type\":\"ROUND_STARTED\",\"match_id\":%ld,\"payload\":{\"round_"
       "id\":%d,\"question_id\":%ld,\"content\":\"%s\",\"options\":%s,"
-      "\"timeout_seconds\":%d}}\n",
-      (long)ctx->match_id, round_id, (long)ctx->round_question_id, content,
-      options_json ? options_json : "{}", timeout_seconds);
+      "\"phase_id\":%d,\"sub_timeout_seconds\":%d,\"main_timeout_seconds\":%d,\"total_rounds\":%d,\"cycle_round\":%d,\"main_generation\":%" PRIu64 ",\"main_user_id\":%" PRId64 ",\"skip_remaining\":%d}}\n",
+      (long)ctx->match_id, round_id, (long)ctx->round_question_id, escaped_content,
+      options, round_id, timeout_seconds, TIMEOUT_MAIN_SECONDS,
+      ctx->rounds_completed, ctx->cycle_completed + 1, ctx->main_generation, ctx->main_user_id,
+      main_index < 0 ? 0 : ctx->players[main_index].skip_count);
 }
 
 /* =========================================================================
  * P8.2 — Cài đặt bộ xử lý kết quả lượt thi đấu độc lập với socket
  * ========================================================================= */
 
-int match_evaluate_round_pure(const MatchContext *ctx, RoundEvaluationResult *out_eval) {
-  if (!ctx || !out_eval)
+static const SelectionAnswerRecord *round_answer(const MatchContext *ctx, int64_t uid) {
+  for (int i = 0; i < ctx->round_answer_count; ++i)
+    if (ctx->round_answers[i].user_id == uid && ctx->round_answers[i].answered)
+      return &ctx->round_answers[i];
+  return NULL;
+}
+
+int match_evaluate_round_pure(const MatchContext *ctx, RoundEvaluationResult *result) {
+  if (!ctx || !result || ctx->player_count < 1 || ctx->player_count > MAX_MATCH_PLAYERS)
+    return -1;
+  int main_index = member_index(ctx, ctx->main_user_id);
+  if (main_index < 0 || ctx->players[main_index].status != PLAYER_STATUS_ACTIVE)
     return -1;
 
-  memset(out_eval, 0, sizeof(RoundEvaluationResult));
-  out_eval->round_id = ctx->current_round;
-  out_eval->old_main_id = ctx->main_user_id;
-  out_eval->new_main_id = ctx->main_user_id;
-  out_eval->winner_user_id = -1;
-  out_eval->new_match_state = MATCH_STATE_ROUND_ACTIVE;
+  memset(result, 0, sizeof(*result));
+  result->round_id = ctx->current_round;
+  result->cycle_round = ctx->cycle_completed + 1;
+  result->main_generation = ctx->main_generation;
+  result->match_id = ctx->match_id;
+  result->question_id = ctx->round_question_id;
+  result->correct_choice = ctx->round_correct_choice[0];
+  result->old_main_id = result->new_main_id = ctx->main_user_id;
+  result->winner_user_id = -1;
+  result->new_match_state = MATCH_STATE_ROUND_ANNOUNCING;
+  result->delta_count = ctx->player_count;
 
-  /* Tìm thông tin người chơi chính */
-  int main_idx = -1;
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (ctx->players[i].user_id == ctx->main_user_id) {
-      main_idx = i;
-      break;
+  bool correct[MAX_MATCH_PLAYERS] = {false};
+  int64_t successor = -1;
+  uint64_t earliest = UINT64_MAX;
+  for (int i = 0; i < ctx->player_count; ++i) {
+    const MatchPlayer *player = &ctx->players[i];
+    if (player->score_units < 0) return -1;
+    PlayerRoundDelta *delta = &result->player_deltas[i];
+    delta->user_id = player->user_id;
+    delta->old_score_units = delta->new_score_units = player->score_units;
+    delta->old_status = delta->new_status = player->status;
+    delta->old_role = delta->new_role = player->role;
+    delta->skip_remaining = player->skip_count;
+    if (player->status != PLAYER_STATUS_ACTIVE) continue;
+    const SelectionAnswerRecord *answer = round_answer(ctx, player->user_id);
+    delta->timed_out = !answer && (i != main_index || !ctx->round_skipped);
+    correct[i] = answer && answer->is_correct;
+    if (i != main_index) {
+      if (correct[i]) {
+        ++result->sub_correct;
+        if (successor < 0 || answer->reception_sequence < earliest) {
+          successor = player->user_id;
+          earliest = answer->reception_sequence;
+        }
+      } else ++result->sub_wrong;
     }
   }
-
-  if (main_idx < 0 || ctx->players[main_idx].status != PLAYER_STATUS_ACTIVE) {
-    out_eval->outcome = ROUND_OUTCOME_INVALID_STATE;
-    return -2;
+  result->main_timeout = result->player_deltas[main_index].timed_out;
+  bool skipped = ctx->round_skipped;
+  bool main_correct = correct[main_index];
+  bool main_eliminated = !main_correct && !skipped;
+  result->outcome = skipped ? ROUND_OUTCOME_MAIN_SKIPPED :
+                    main_correct ? ROUND_OUTCOME_MAIN_CORRECT : ROUND_OUTCOME_MAIN_WRONG;
+  int wrong_bonus = 10 * result->sub_wrong;
+  int32_t points = ctx->players[main_index].score_units;
+  int32_t deduction = skipped ? points / 2 : points;
+  if (!main_correct) result->pool = (int64_t)deduction + wrong_bonus;
+  if (main_eliminated) result->new_main_id = successor;
+  result->pending_end = result->sub_correct == 0 ||
+                        (main_eliminated && result->sub_correct == 1);
+  if (result->pending_end) result->winner_user_id = result->new_main_id;
+  if (!main_eliminated && result->cycle_round == 20) result->pending_end = true;
+  int64_t sub_bonus = 10;
+  if (!main_correct && result->sub_correct) {
+    sub_bonus += result->pool / result->sub_correct;
+    result->discarded = (int)(result->pool % result->sub_correct);
   }
-
-  /* Khởi tạo danh sách delta cho mọi người chơi đang có trong trận */
-  out_eval->delta_count = ctx->player_count;
-  for (int i = 0; i < ctx->player_count; i++) {
-    out_eval->player_deltas[i].user_id = ctx->players[i].user_id;
-    out_eval->player_deltas[i].old_score_units = ctx->players[i].score_units;
-    out_eval->player_deltas[i].new_score_units = ctx->players[i].score_units;
-    out_eval->player_deltas[i].score_delta_units = 0;
-    out_eval->player_deltas[i].old_status = ctx->players[i].status;
-    out_eval->player_deltas[i].new_status = ctx->players[i].status;
-    out_eval->player_deltas[i].old_role = ctx->players[i].role;
-    out_eval->player_deltas[i].new_role = ctx->players[i].role;
+  for (int i = 0; i < ctx->player_count; ++i) {
+    PlayerRoundDelta *delta = &result->player_deltas[i];
+    int64_t next = delta->old_score_units;
+    if (i == main_index) {
+      next = main_correct ? next + 10 + wrong_bonus : next - deduction;
+      if (skipped) delta->skip_remaining = 0;
+    } else if (correct[i]) next += sub_bonus;
+    if (delta->old_status == PLAYER_STATUS_ACTIVE &&
+        (i == main_index ? main_eliminated : !correct[i])) {
+      delta->new_status = PLAYER_STATUS_ELIMINATED;
+      delta->new_role = ROLE_NONE;
+      delta->skip_remaining = 0;
+    }
+    if (next > INT32_MAX) return -1;
+    delta->new_score_units = (int32_t)next;
+    delta->score_delta_units = delta->new_score_units - delta->old_score_units;
   }
-
-  /* Xác định kết quả đáp án của người chính và người phụ */
-  bool main_correct = false;
-  for (int i = 0; i < ctx->round_answer_count; i++) {
-    if (ctx->round_answers[i].user_id == ctx->main_user_id &&
-        ctx->round_answers[i].answered) {
-      main_correct = ctx->round_answers[i].is_correct;
-      break;
-    }
-  }
-
-  /* Phân loại các người phụ đang ACTIVE: ai đúng, ai sai/không trả lời */
-  int sub_correct_indices[MAX_MATCH_PLAYERS];
-  int sub_correct_count = 0;
-  uint64_t sub_correct_times[MAX_MATCH_PLAYERS];
-
-  int sub_wrong_indices[MAX_MATCH_PLAYERS];
-  int sub_wrong_count = 0;
-
-  for (int i = 0; i < ctx->player_count; i++) {
-    if (i == main_idx)
-      continue;
-    if (ctx->players[i].status != PLAYER_STATUS_ACTIVE)
-      continue;
-
-    /* Tìm đáp án của người phụ này */
-    bool answered = false;
-    bool is_correct = false;
-    uint64_t ans_time = UINT64_MAX;
-
-    for (int j = 0; j < ctx->round_answer_count; j++) {
-      if (ctx->round_answers[j].user_id == ctx->players[i].user_id &&
-          ctx->round_answers[j].answered) {
-        answered = true;
-        is_correct = ctx->round_answers[j].is_correct;
-        ans_time = ctx->round_answers[j].server_time_ns;
-        break;
-      }
-    }
-
-    if (answered && is_correct) {
-      sub_correct_indices[sub_correct_count] = i;
-      sub_correct_times[sub_correct_count] = ans_time;
-      sub_correct_count++;
-    } else {
-      sub_wrong_indices[sub_wrong_count] = i;
-      sub_wrong_count++;
-    }
-  }
-
-  /* =========================================================================
-   * NHÁNH 1: Người chơi chính trả lời ĐÚNG
-   * ========================================================================= */
-  if (main_correct) {
-    out_eval->outcome = ROUND_OUTCOME_MAIN_CORRECT;
-
-    /* Người chính gom toàn bộ điểm của người phụ trả lời sai/không trả lời */
-    int32_t total_won_units = 0;
-    for (int k = 0; k < sub_wrong_count; k++) {
-      int idx = sub_wrong_indices[k];
-      int32_t pts = ctx->players[idx].score_units;
-      total_won_units += pts;
-
-      /* Người phụ trả lời sai bị loại */
-      out_eval->player_deltas[idx].score_delta_units = -pts;
-      out_eval->player_deltas[idx].new_score_units = 0;
-      out_eval->player_deltas[idx].new_status = PLAYER_STATUS_ELIMINATED;
-    }
-
-    /* Cộng dồn điểm cho người chính */
-    out_eval->player_deltas[main_idx].score_delta_units = total_won_units;
-    out_eval->player_deltas[main_idx].new_score_units += total_won_units;
-
-    /* Nếu không còn người phụ nào trả lời đúng -> Người chính THẮNG TRẬN */
-    if (sub_correct_count == 0) {
-      out_eval->winner_user_id = ctx->main_user_id;
-      out_eval->new_match_state = MATCH_STATE_ENDED;
-    } else {
-      out_eval->winner_user_id = -1;
-      out_eval->new_match_state = MATCH_STATE_ROUND_ACTIVE;
-    }
-
-    return 0;
-  }
-
-  /* =========================================================================
-   * NHÁNH 2: Người chơi chính trả lời SAI (hoặc hết hạn / không nộp)
-   * ========================================================================= */
-  out_eval->outcome = ROUND_OUTCOME_MAIN_WRONG;
-
-  /* Người chơi chính bị loại */
-  int32_t main_score = ctx->players[main_idx].score_units;
-  out_eval->player_deltas[main_idx].score_delta_units = -main_score;
-  out_eval->player_deltas[main_idx].new_score_units = 0;
-  out_eval->player_deltas[main_idx].new_status = PLAYER_STATUS_ELIMINATED;
-  out_eval->player_deltas[main_idx].new_role = ROLE_NONE;
-
-  /* Nếu không có người phụ nào trả lời đúng: Cuộc thi kết thúc, không ai thắng */
-  if (sub_correct_count == 0) {
-    out_eval->winner_user_id = -1;
-    out_eval->new_match_state = MATCH_STATE_ENDED;
-    out_eval->new_main_id = -1;
-    /* Người chính bị loại nhưng trong kịch bản tất cả cùng sai và trận kết thúc,
-     * bảo toàn tổng điểm hoặc giữ nguyên điểm để atomic check hợp lệ */
-    out_eval->player_deltas[main_idx].score_delta_units = 0;
-    out_eval->player_deltas[main_idx].new_score_units = main_score;
-    return 0;
-  }
-
-  /* Xác định tân người chơi chính: người phụ đúng gửi đáp án đến server sớm nhất */
-  int earliest_sub_idx = sub_correct_indices[0];
-  uint64_t earliest_time = sub_correct_times[0];
-
-  for (int k = 1; k < sub_correct_count; k++) {
-    int idx = sub_correct_indices[k];
-    uint64_t t = sub_correct_times[k];
-    if (t < earliest_time) {
-      earliest_time = t;
-      earliest_sub_idx = idx;
-    } else if (t == earliest_time) {
-      /* Tie-break: user_id nhỏ hơn ưu tiên */
-      if (ctx->players[idx].user_id < ctx->players[earliest_sub_idx].user_id) {
-        earliest_time = t;
-        earliest_sub_idx = idx;
-      }
-    }
-  }
-
-  out_eval->new_main_id = ctx->players[earliest_sub_idx].user_id;
-  out_eval->player_deltas[earliest_sub_idx].new_role = ROLE_MAIN;
-
-  /* Chia đều điểm của người chơi chính cho các người chơi phụ còn lại trong trận */
-  /* Tổng số người phụ còn lại = sub_correct_count + sub_wrong_count */
-  int total_surviving_subs = sub_correct_count + sub_wrong_count;
-  if (total_surviving_subs > 0 && main_score > 0) {
-    int32_t base_share = main_score / total_surviving_subs;
-    int32_t remainder = main_score % total_surviving_subs;
-
-    /* Cộng điểm cơ bản cho tất cả người phụ còn lại */
-    for (int k = 0; k < sub_correct_count; k++) {
-      int idx = sub_correct_indices[k];
-      out_eval->player_deltas[idx].score_delta_units += base_share;
-      out_eval->player_deltas[idx].new_score_units += base_share;
-    }
-    for (int k = 0; k < sub_wrong_count; k++) {
-      int idx = sub_wrong_indices[k];
-      out_eval->player_deltas[idx].score_delta_units += base_share;
-      out_eval->player_deltas[idx].new_score_units += base_share;
-    }
-
-    /* Phân phối remainder (nếu có): ưu tiên người trả lời đúng sớm nhất theo thứ tự */
-    int r_distributed = 0;
-    if (remainder > 0) {
-      /* Ưu tiên 1: người phụ trả lời đúng sớm nhất (earliest_sub_idx) */
-      out_eval->player_deltas[earliest_sub_idx].score_delta_units += 1;
-      out_eval->player_deltas[earliest_sub_idx].new_score_units += 1;
-      r_distributed++;
-
-      /* Nếu còn dư tiếp, chia cho các người phụ đúng khác theo thứ tự */
-      for (int k = 0; k < sub_correct_count && r_distributed < remainder; k++) {
-        int idx = sub_correct_indices[k];
-        if (idx == earliest_sub_idx)
-          continue;
-        out_eval->player_deltas[idx].score_delta_units += 1;
-        out_eval->player_deltas[idx].new_score_units += 1;
-        r_distributed++;
-      }
-      /* Ưu tiên 2: nếu vẫn còn dư, chia tiếp cho người phụ sai theo thứ tự */
-      for (int k = 0; k < sub_wrong_count && r_distributed < remainder; k++) {
-        int idx = sub_wrong_indices[k];
-        out_eval->player_deltas[idx].score_delta_units += 1;
-        out_eval->player_deltas[idx].new_score_units += 1;
-        r_distributed++;
-      }
-    }
-  }
-
-  out_eval->winner_user_id = -1;
-  out_eval->new_match_state = MATCH_STATE_ROUND_ACTIVE;
-
   return 0;
 }
 
 int match_apply_evaluation(MatchContext *ctx, const RoundEvaluationResult *eval) {
-  if (!ctx || !eval)
+  if (!ctx || !eval || !ctx->round_closed || ctx->round_evaluated ||
+      ctx->state != MATCH_STATE_ROUND_EVALUATING ||
+      eval->round_id != ctx->current_round || eval->match_id != ctx->match_id)
     return -1;
+  ++ctx->rounds_completed;
+  ++ctx->cycle_completed;
+  ctx->round_evaluated = true;
 
   /* Cập nhật thông tin trận đấu */
   ctx->state = eval->new_match_state;
-  ctx->main_user_id = eval->new_main_id;
-  ctx->winner_user_id = eval->winner_user_id;
+  ctx->main_user_id = eval->outcome == ROUND_OUTCOME_MAIN_WRONG ? -1 : eval->new_main_id;
+  ctx->pending_main_id = eval->new_main_id;
+  ctx->pending_winner_id = eval->winner_user_id;
+  ctx->pending_end = eval->pending_end;
+  if (eval->pending_end) {
+    if (eval->outcome == ROUND_OUTCOME_MAIN_WRONG)
+      ctx->finish_reason = eval->new_main_id > 0 ? "SOLE_CORRECT_SUB" : "ALL_WRONG";
+    else if (eval->sub_correct == 0)
+      ctx->finish_reason = eval->outcome == ROUND_OUTCOME_MAIN_SKIPPED ?
+                           "MAIN_SKIPPED_LAST_SUB" : "MAIN_CORRECT_LAST_SUB";
+    else ctx->finish_reason = "MAIN_CYCLE_COMPLETED";
+  }
 
   /* Cập nhật điểm, vai trò và trạng thái cho từng người chơi */
   for (int d = 0; d < eval->delta_count; d++) {
@@ -943,7 +1000,11 @@ int match_apply_evaluation(MatchContext *ctx, const RoundEvaluationResult *eval)
     for (int p = 0; p < ctx->player_count; p++) {
       if (ctx->players[p].user_id == uid) {
         ctx->players[p].score_units = eval->player_deltas[d].new_score_units;
+        if (eval->player_deltas[d].old_status == PLAYER_STATUS_ACTIVE &&
+            eval->player_deltas[d].new_status == PLAYER_STATUS_ELIMINATED)
+          ctx->players[p].eliminated_round = ctx->current_round;
         ctx->players[p].status = eval->player_deltas[d].new_status;
+        ctx->players[p].skip_count = eval->player_deltas[d].skip_remaining;
         ctx->players[p].role = eval->player_deltas[d].new_role;
         break;
       }
@@ -974,26 +1035,7 @@ int match_evaluate_and_commit_round(MatchContext *ctx, RoundEvaluationResult *ou
     return -4; /* Lỗi khi phân tích lượt */
   }
 
-  /* 4. Kiểm tra bảo toàn toàn vẹn dữ liệu điểm (Atomic integrity check):
-   * Tổng điểm của toàn bộ người chơi trước và sau đánh giá phải bảo toàn 100%.
-   * Không cho phép thất thoát điểm hoặc sinh điểm ảo. */
-  int32_t total_before = 0;
-  for (int p = 0; p < ctx->player_count; p++) {
-    total_before += ctx->players[p].score_units;
-  }
-
-  int32_t total_after = 0;
-  for (int d = 0; d < local_eval.delta_count; d++) {
-    total_after += local_eval.player_deltas[d].new_score_units;
-  }
-
-  if (total_before != total_after) {
-    /* Phát hiện lỗi toàn vẹn -> Hủy bỏ, KHÔNG CẬP NHẬT MỘT PHẦN */
-    return -5;
-  }
-
-  /* 5. Áp dụng kết quả nguyên tử vào RAM */
-  match_apply_evaluation(ctx, &local_eval);
+  if (match_apply_evaluation(ctx, &local_eval) != 0) return -4;
 
   /* Đánh dấu đã chấm xong lượt này */
   ctx->round_evaluated = true;
@@ -1020,9 +1062,18 @@ int match_build_round_result(const RoundEvaluationResult *eval, char *out_buf,
       out_buf, out_size,
       "{\"type\":\"ROUND_RESULT\",\"round_id\":%d,\"payload\":{\"outcome\":"
       "\"%s\",\"winner_user_id\":%ld,\"new_main_id\":%ld,\"match_state\":%d,"
-      "\"deltas\":[",
+      "\"match_id\":%" PRId64 ",\"question_id\":%" PRId64 ",\"announcement_seconds\":5,"
+      "\"correct_choice\":\"%c\",\"pool\":%" PRId64 ",\"discarded\":%d,"
+      "\"sub_correct\":%d,\"sub_wrong\":%d,\"main_timeout\":%s,\"pending_end\":%s,\"active_count\":%d,\"successor_skip_remaining\":%d,\"total_rounds\":%d,\"cycle_round\":%d,\"main_generation\":%" PRIu64 ",\"deltas\":[",
       eval->round_id, outcome_str, (long)eval->winner_user_id,
-      (long)eval->new_main_id, (int)eval->new_match_state);
+      (long)eval->new_main_id, (int)eval->new_match_state, eval->match_id,
+      eval->question_id, eval->correct_choice >= 'A' && eval->correct_choice <= 'D' ?
+                         eval->correct_choice : '?',
+      eval->pool, eval->discarded, eval->sub_correct,
+      eval->sub_wrong, eval->main_timeout ? "true" : "false", eval->pending_end ? "true" : "false",
+      eval->sub_correct + (eval->outcome != ROUND_OUTCOME_MAIN_WRONG),
+      eval->new_main_id > 0 && eval->new_main_id != eval->old_main_id,
+      eval->round_id, eval->cycle_round, eval->main_generation);
 
   if (written < 0 || (size_t)written >= out_size)
     return -1;
@@ -1031,10 +1082,12 @@ int match_build_round_result(const RoundEvaluationResult *eval, char *out_buf,
     const PlayerRoundDelta *d = &eval->player_deltas[i];
     int n = snprintf(
         out_buf + written, out_size - written,
-        "%s{\"user_id\":%ld,\"score_delta\":%d,\"new_score\":%d,\"status\":%d,"
-        "\"role\":%d}",
-        (i > 0 ? "," : ""), (long)d->user_id, (int)d->score_delta_units,
-        (int)d->new_score_units, (int)d->new_status, (int)d->new_role);
+        "%s{\"user_id\":%ld,\"old_score\":%d,\"timeout\":%s,\"score_delta\":%d,\"new_score\":%d,\"status\":%d,"
+        "\"role\":%d,\"skip_remaining\":%d,\"bring_home\":%s}",
+        (i > 0 ? "," : ""), (long)d->user_id, (int)d->old_score_units,
+        d->timed_out ? "true" : "false", (int)d->score_delta_units,
+        (int)d->new_score_units, (int)d->new_status, (int)d->new_role,
+        d->skip_remaining, d->new_status == PLAYER_STATUS_ELIMINATED ? "0" : "null");
 
     if (n < 0 || (size_t)(written + n) >= out_size)
       return -1;
@@ -1072,58 +1125,64 @@ bool match_is_game_finished(const MatchContext *ctx, MatchEndReason *out_reason)
   return true;
 }
 
-int match_build_game_finished(const MatchContext *ctx, char *out_buf, size_t out_size) {
-  if (!ctx || !out_buf || out_size == 0)
-    return -1;
+const char *match_terminal_reason(const MatchContext *ctx) {
+  return ctx->pending_end ? ctx->finish_reason : NULL;
+}
 
-  MatchEndReason reason = END_REASON_ALL_WRONG;
-  match_is_game_finished(ctx, &reason);
-
-  const char *reason_str = "ALL_WRONG";
-  if (reason == END_REASON_WINNER)
-    reason_str = "WINNER";
-  else if (reason == END_REASON_ABORTED)
-    reason_str = "ABORTED";
-
-  /* Tìm tên người chiến thắng nếu có */
-  const char *winner_name = "";
-  if (ctx->winner_user_id > 0) {
-    for (int i = 0; i < ctx->player_count; i++) {
-      if (ctx->players[i].user_id == ctx->winner_user_id) {
-        winner_name = ctx->players[i].username;
-        break;
-      }
-    }
-  }
-
-  int written = snprintf(
-      out_buf, out_size,
-      "{\"type\":\"GAME_FINISHED\",\"match_id\":%ld,\"payload\":{\"reason\":"
-      "\"%s\",\"winner_user_id\":%ld,\"winner_username\":\"%s\",\"final_scores\":[",
-      (long)ctx->match_id, reason_str, (long)ctx->winner_user_id, winner_name);
-
-  if (written < 0 || (size_t)written >= out_size)
-    return -1;
-
-  for (int i = 0; i < ctx->player_count; i++) {
+void match_final_placements(const MatchContext *ctx, MatchPlacement *placements) {
+  for (int i = 0; i < ctx->player_count; ++i) {
     const MatchPlayer *p = &ctx->players[i];
-    int n = snprintf(
-        out_buf + written, out_size - written,
-        "%s{\"user_id\":%ld,\"username\":\"%s\",\"score\":%d,\"status\":%d}",
-        (i > 0 ? "," : ""), (long)p->user_id, p->username,
-        (int)p->score_units, (int)p->status);
-
-    if (n < 0 || (size_t)(written + n) >= out_size)
-      return -1;
-    written += n;
+    placements[i].bring_home = p->status == PLAYER_STATUS_ACTIVE ? p->score_units : 0;
+    placements[i].rank = placements[i].bring_home > 0 ? 1 : 0;
   }
+  for (int i = 0; i < ctx->player_count; ++i) {
+    if (!placements[i].rank) continue;
+    for (int j = 0; j < ctx->player_count; ++j)
+      if (placements[j].bring_home > placements[i].bring_home) ++placements[i].rank;
+  }
+}
 
-  int closing = snprintf(out_buf + written, out_size - written, "]}}\n");
-  if (closing < 0 || (size_t)(written + closing) >= out_size)
-    return -1;
-  written += closing;
-
-  return written;
+int match_build_game_finished(const MatchContext *ctx, char *out, size_t cap) {
+  if (!ctx || !out || cap == 0) return -1;
+  const char *reason = ctx->finish_reason ? ctx->finish_reason :
+      (ctx->winner_user_id > 0 ? "WINNER" : "ALL_WRONG");
+  MatchPlacement results[MAX_MATCH_PLAYERS];
+  match_final_placements(ctx, results);
+  int order[MAX_MATCH_PLAYERS], count = 0;
+  const char *winner_name = "";
+  for (int i = 0; i < ctx->player_count; ++i) {
+    if (ctx->players[i].user_id == ctx->winner_user_id) winner_name = ctx->players[i].username;
+    if (!results[i].rank) continue;
+    int j = count++;
+    while (j && results[order[j-1]].rank > results[i].rank) {
+      order[j] = order[j-1];
+      --j;
+    }
+    order[j] = i;
+  }
+  char name[USERNAME_MAX_LEN * 6 + 1];
+  if (!json_escape(winner_name, name, sizeof(name))) return -1;
+  int used = snprintf(out, cap,
+      "{\"type\":\"GAME_FINISHED\",\"match_id\":%" PRId64 ",\"payload\":{\"reason\":\"%s\","
+      "\"winner_user_id\":%" PRId64 ",\"winner_username\":\"%s\",\"total_rounds\":%d,"
+      "\"cycle_rounds\":%d,\"main_generation\":%" PRIu64 ",\"final_scores\":[",
+      ctx->match_id, reason, ctx->winner_user_id, name, ctx->rounds_completed,
+      ctx->cycle_completed, ctx->main_generation);
+  if (used < 0 || (size_t)used >= cap) return -1;
+  for (int i = 0; i < count; ++i) {
+    int j = order[i];
+    const MatchPlayer *p = &ctx->players[j];
+    if (!json_escape(p->username, name, sizeof(name))) return -1;
+    int n = snprintf(out + used, cap - (size_t)used,
+        "%s{\"user_id\":%" PRId64 ",\"username\":\"%s\",\"player_number\":%d,\"score\":%" PRId32
+        ",\"bring_home\":%" PRId32 ",\"rank\":%d,\"role\":%d,\"status\":%d}",
+        i ? "," : "", p->user_id, name, p->player_number, p->score_units,
+        results[j].bring_home, results[j].rank, p->role, p->status);
+    if (n < 0 || (size_t)n >= cap - (size_t)used) return -1;
+    used += n;
+  }
+  int n = snprintf(out + used, cap - (size_t)used, "]}}\n");
+  return n < 0 || (size_t)n >= cap - (size_t)used ? -1 : used + n;
 }
 
 /* =========================================================================
@@ -1149,11 +1208,13 @@ int match_build_score_updated(const MatchContext *ctx, char *out_buf,
     const MatchPlayer *p = &ctx->players[i];
     /* Chỉ gửi thông tin điểm của người chơi trong trận (không bao gồm DISCONNECTED) */
     if (p->status == PLAYER_STATUS_ACTIVE || p->status == PLAYER_STATUS_ELIMINATED) {
+      char escaped_name[USERNAME_MAX_LEN * 6 + 1];
+      if (!json_escape(p->username, escaped_name, sizeof(escaped_name))) return -1;
       int n = snprintf(
           out_buf + written, out_size - written,
           "%s{\"user_id\":%ld,\"username\":\"%s\",\"score\":%d,\"status\":%d,"
           "\"role\":%d}",
-          (item_count > 0 ? "," : ""), (long)p->user_id, p->username,
+          (item_count > 0 ? "," : ""), (long)p->user_id, escaped_name,
           (int)p->score_units, (int)p->status, (int)p->role);
 
       if (n < 0 || (size_t)(written + n) >= out_size)
