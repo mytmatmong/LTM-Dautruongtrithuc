@@ -1,6 +1,6 @@
 ## 📌 THÔNG TIN MÁY ẢO
 
-* **Địa chỉ IP:** `192.168.113.3`
+* **Địa chỉ IP:** `192.168.56.103`
 * **Cổng (Port):** `22`
 * **Tài khoản (User):** `vboxuser`
 
@@ -21,7 +21,7 @@
 Mở Terminal trên Windows (PowerShell hoặc Terminal tích hợp trong IDE) và chạy câu lệnh:
 
 ```powershell
-ssh vboxuser@192.168.113.3
+ssh vboxuser@192.168.56.103
 ```
 
 * Nhập mật khẩu máy ảo khi được yêu cầu.

@@ -38,7 +38,7 @@ typedef pthread_t thread_t;
 
 #define DEFAULT_HOST "127.0.0.1"
 #define DEFAULT_PORT 8080
-#define DEFAULT_DB_PATH "server.db"
+#define DEFAULT_DB_PATH "src/server/server.db"
 #define BACKLOG_QUEUE 128
 #define MAX_CONCURRENT_CLIENTS 100
 #define SESSION_EXPIRY_SECONDS (24 * 3600) /* 24 giờ */
@@ -215,7 +215,8 @@ static void broadcast_game_started(void);
 static void broadcast_selection_question(void);
 static void broadcast_role_assigned(void);
 static void broadcast_round_started(void);
-static void broadcast_round_result_and_scores(const RoundEvaluationResult *eval);
+static void
+broadcast_round_result_and_scores(const RoundEvaluationResult *eval);
 
 #ifdef _WIN32
 static unsigned __stdcall timer_watcher_thread(void *arg)
@@ -282,8 +283,8 @@ static void *timer_watcher_thread(void *arg)
                                    : "Main wrong / timeout";
 
         /* Chép danh sách answers */
-        for (int a = 0; a < g_active_match.round_answer_count &&
-                        a < DB_MAX_ROUND_ANSWERS;
+        for (int a = 0;
+             a < g_active_match.round_answer_count && a < DB_MAX_ROUND_ANSWERS;
              a++) {
           tx.answers[a].user_id = g_active_match.round_answers[a].user_id;
           snprintf(tx.answers[a].choice, sizeof(tx.answers[a].choice), "%s",
@@ -325,8 +326,9 @@ static void *timer_watcher_thread(void *arg)
         unlock_db();
 
         if (db_tx_rc == DB_SUCCESS) {
-          printf("[DB] Ghi nhận lịch sử lượt %d (Match %ld) vào DB thành công!\n",
-                 eval.round_id, (long)tx.match_id);
+          printf(
+              "[DB] Ghi nhận lịch sử lượt %d (Match %ld) vào DB thành công!\n",
+              eval.round_id, (long)tx.match_id);
         } else {
           fprintf(stderr,
                   "[DB ERROR] Ghi nhận lịch sử lượt %d thất bại -> Đã rollback "
@@ -405,7 +407,8 @@ static void broadcast_round_started(void) {
          round_id, sent, count, (long)q.question_id);
 }
 
-static void broadcast_round_result_and_scores(const RoundEvaluationResult *eval) {
+static void
+broadcast_round_result_and_scores(const RoundEvaluationResult *eval) {
   if (!eval)
     return;
 
@@ -417,7 +420,8 @@ static void broadcast_round_result_and_scores(const RoundEvaluationResult *eval)
   lock_match();
   match_build_round_result(eval, res_buf, sizeof(res_buf));
   match_build_score_updated(&g_active_match, score_buf, sizeof(score_buf));
-  /* Gửi ROUND_RESULT và SCORE_UPDATED cho cả người chơi vừa bị ELIMINATED trong lượt */
+  /* Gửi ROUND_RESULT và SCORE_UPDATED cho cả người chơi vừa bị ELIMINATED trong
+   * lượt */
   count = match_get_active_player_sockets(&g_active_match, true, sock_list,
                                           MAX_MATCH_PLAYERS);
   unlock_match();
@@ -836,9 +840,9 @@ static void *handle_client_thread(void *arg)
     lock_db();
     db_session_invalidate_all_for_user(g_db, thread_user_id);
     unlock_db();
-    printf(
-        "[Thread %s:%u] Đã vô hiệu hóa phiên của user ID %ld khi ngắt kết nối\n",
-        client_ip, (unsigned)client_port, (long)thread_user_id);
+    printf("[Thread %s:%u] Đã vô hiệu hóa phiên của user ID %ld khi ngắt kết "
+           "nối\n",
+           client_ip, (unsigned)client_port, (long)thread_user_id);
   }
 
   free(rb);
@@ -850,8 +854,9 @@ static void *handle_client_thread(void *arg)
   int current_count = g_active_clients;
   unlock_sync();
 
-  printf("[Thread] Kết thúc phục vụ %s:%d. Còn lại %d clients đang hoạt động.\n",
-         client_ip, client_port, current_count);
+  printf(
+      "[Thread] Kết thúc phục vụ %s:%d. Còn lại %d clients đang hoạt động.\n",
+      client_ip, client_port, current_count);
 
   free(ctx);
 
@@ -889,6 +894,39 @@ int main(int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
   printf("Cơ sở dữ liệu SQLite khởi tạo thành công tại: %s\n", db_path);
+
+  /* Nạp dữ liệu mẫu (user, câu hỏi) nếu chưa có */
+  {
+    const char *sample_users[] = {"player1", "player2", "player3"};
+    for (size_t i = 0; i < 3; i++) {
+      int64_t uid = 0;
+      char hash_buf[AUTH_HASH_BUF_SIZE];
+      if (db_user_get_by_username(g_db, sample_users[i], &uid, hash_buf,
+                                  sizeof(hash_buf)) == DB_ERR_NOTFOUND) {
+        if (auth_hash_password("123456", hash_buf, sizeof(hash_buf)) == 0) {
+          db_user_create(g_db, sample_users[i], hash_buf, &uid);
+        }
+      }
+    }
+
+    DbQuestion q_check;
+    if (db_question_get_random(g_db, &q_check) == DB_ERR_NOTFOUND) {
+      int64_t qid = 0;
+      db_question_create(
+          g_db, "Thủ đô của Việt Nam là thành phố nào?",
+          "[\"Hà Nội\", \"TP. Hồ Chí Minh\", \"Đà Nẵng\", \"Huế\"]", "A", 1,
+          &qid);
+      db_question_create(
+          g_db, "Giao thức TCP hoạt động ở tầng nào trong mô hình OSI?",
+          "[\"Tầng Vật lý\", \"Tầng Mạng\", \"Tầng Giao vận\", \"Tầng Ứng "
+          "dụng\"]",
+          "C", 1, &qid);
+      db_question_create(
+          g_db, "Hàm nào dùng để tạo socket trong lập trình mạng C?",
+          "[\"bind()\", \"socket()\", \"listen()\", \"accept()\"]", "B", 1,
+          &qid);
+    }
+  }
 
   /* Khởi tạo phòng chờ trận mặc định (match_id = 1) */
   match_init(&g_active_match, 1);
