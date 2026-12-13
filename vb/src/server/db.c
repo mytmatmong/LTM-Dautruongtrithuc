@@ -924,7 +924,12 @@ static int refresh_leaderboard(sqlite3 *db) {
 
 static const char *const PAGE_SQL[] = {
     [DB_HISTORY] =
-        "SELECT " SUMMARY_FIELDS "," MY_FIELDS " FROM match_placements p" FINAL_JOIN
+        "SELECT json_object('match_id',m.match_id,'started_at',m.started_at,"
+        "'ended_at',m.ended_at,'winner_user_id',m.winner_user_id,'reason',o.reason,"
+        "'total_rounds',o.total_rounds,'player_count',"
+        "(SELECT count(*) FROM match_placements q WHERE q.match_id=p.match_id),"
+        "'role',p.role,'status',p.status,'score',p.score,'bring_home',p.bring_home,'rank',p.rank)"
+        " FROM match_placements p" FINAL_JOIN
         "WHERE p.user_id=?1 AND " FINAL_ONLY " ORDER BY p.match_id DESC LIMIT ?3 OFFSET ?4",
     [DB_LEADERBOARD] =
         "SELECT user_id,username,total_points,rank FROM temp.board_rows"
@@ -991,7 +996,10 @@ int db_read_page(sqlite3 *db, DbReadKind kind, int64_t uid, int64_t match_id,
     if (!page_append(out,cap,&used,"{\"offset\":%d,\"limit\":%d,\"rows\":[",offset,limit)) goto done;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && count < limit) {
         if (count && !page_append(out,cap,&used,",")) goto done;
-        if (!page_row(stmt,out,cap,&used)) goto done;
+        if (kind == DB_HISTORY) {
+            const char *row = (const char *)sqlite3_column_text(stmt, 0);
+            if (!row || !page_append(out, cap, &used, "%s", row)) goto done;
+        } else if (!page_row(stmt,out,cap,&used)) goto done;
         ++count;
     }
     if (rc == SQLITE_DONE || rc == SQLITE_ROW) {

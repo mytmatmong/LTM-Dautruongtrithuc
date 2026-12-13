@@ -1,0 +1,18 @@
+[
+  {
+    "id": 900000001,
+    "category": "GENERAL",
+    "difficulty": "EASY",
+    "question": "Một giờ có bao nhiêu phút?",
+    "options": {"A": "30", "B": "45", "C": "60", "D": "90"},
+    "correct_answer": "C"
+  },
+  {
+    "id": 900000002,
+    "category": "MATH_LOGIC",
+    "difficulty": "EASY",
+    "question": "Một hình vuông có chu vi 36 cm. Mỗi cạnh dài bao nhiêu cm?",
+    "options": {"A": "6", "B": "9", "C": "12", "D": "18"},
+    "correct_answer": "B"
+  }
+]

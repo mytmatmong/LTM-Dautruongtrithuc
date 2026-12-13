@@ -80,10 +80,14 @@ static NetStatus send_all(socket_t sockfd, const void *buf, size_t total_bytes, 
         if (timeout_ms > 0) {
             if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return NET_STATUS_ERR_SOCKET;
             long long remaining = deadline - now.tv_sec * 1000LL - now.tv_nsec / 1000000;
-            if (remaining <= 0) return NET_STATUS_ERR_SOCKET;
+            if (remaining <= 0) {
+                errno = ETIMEDOUT;
+                return NET_STATUS_ERR_SOCKET;
+            }
             struct pollfd target = {sockfd, POLLOUT, 0};
             int ready = poll(&target, 1, (int)remaining);
             if (ready < 0 && errno == EINTR) continue;
+            if (ready == 0) errno = ETIMEDOUT;
             if (ready <= 0) return NET_STATUS_ERR_SOCKET;
         }
         ssize_t bytes = send(sockfd, ptr + total_sent, bytes_left,

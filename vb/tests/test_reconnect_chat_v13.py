@@ -42,7 +42,7 @@ def chat(client, message, expected=None, **extra):
     return event
 
 
-def run(count, successor=False):
+def run(count, successor=False, before_stop=None):
     with tempfile.TemporaryDirectory(prefix="arena14-") as directory, ExitStack() as cleanup:
         db = Path(directory) / "arena.db"
         with socket.socket() as reserve:
@@ -60,6 +60,8 @@ def run(count, successor=False):
                     server.kill()
                     server.wait(5)
         cleanup.callback(stop)
+        if before_stop:
+            cleanup.callback(before_stop, server, port)
         deadline = time.monotonic() + 7
         while True:
             try:
@@ -205,7 +207,7 @@ def run(count, successor=False):
         group = list(range(2, min(count-1,7))) if count > 2 else []
         for i in group:
             clients[i].socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            clients[i].close()
+            clients[i].abort()
         if group:
             wait_for_slots(len(group))
             snapshots = parallel(lambda i: reconnect(i,close=False),group)

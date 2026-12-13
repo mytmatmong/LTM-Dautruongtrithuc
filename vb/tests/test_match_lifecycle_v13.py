@@ -22,7 +22,7 @@ def register(client):
     return answer["payload"]["user_id"]
 
 
-def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
+def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None, question_source=None):
     host = clients[0]
     for client in clients:
         assert client.request("JOIN_LOBBY")["status"] == "ok"
@@ -31,6 +31,10 @@ def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
         assert client.until("SET_READY_RESULT", {"LOBBY_UPDATED"})["status"] == "ok"
     host.send("START_GAME")
     starts = {"START_GAME_RESULT", "LOBBY_UPDATED", "COUNTDOWN_STARTED", "COUNTDOWN_TICK", "GAME_STARTED"}
+    if question_source:
+        countdowns = [c.until("COUNTDOWN_STARTED", starts) for c in clients]
+        assert all(frame == countdowns[0] and frame["match_id"] == match_id and
+                   frame["remaining_seconds"] == 10 for frame in countdowns)
     if mode == "empty":
         for client in clients:
             client.until("SELECTION_STOPPED", starts)
@@ -46,7 +50,8 @@ def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
     selection = [client.receive("SELECTION_QUESTION") for client in clients]
     assert all(frame == selection[0] for frame in selection)
     payload = selection[0]["payload"]
-    assert host.request("SELECTION_ANSWER", choice="A", match_id=match_id,
+    selection_answer, _ = question_source(payload) if question_source else ("A", "B")
+    assert host.request("SELECTION_ANSWER", choice=selection_answer, match_id=match_id,
                         selection_attempt=payload["selection_attempt"],
                         question_id=payload["question_id"])["status"] == "ok"
     assigned = [client.receive("ROLE_ASSIGNED", 18)["payload"] for client in clients]
@@ -79,6 +84,7 @@ def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
         assert q["main_generation"] == generation and q["main_user_id"] == main
         assert q["question_id"] > question
         question = q["question_id"]
+        answer, incorrect = question_source(q) if question_source else ("A", "B")
         params = dict(match_id=match_id, round_id=round_id, phase_id=q["phase_id"], question_id=question)
         if on_round:
             on_round(params, active, main)
@@ -100,11 +106,11 @@ def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
         if skip:
             assert active[main].request("SKIP_REQUEST", "SKIP_RESULT", **params)["status"] == "ok"
         else:
-            assert active[main].request("ANSWER_SUBMIT", "ANSWER_ACK", choice="B" if main_wrong else "A",
+            assert active[main].request("ANSWER_SUBMIT", "ANSWER_ACK", choice=incorrect if main_wrong else answer,
                                          **params)["status"] == "ok"
         # Send SUBs in reverse order to make succession depend on reception.
         for uid in reversed(subs):
-            assert active[uid].request("ANSWER_SUBMIT", "ANSWER_ACK", choice="B" if uid in wrong else "A",
+            assert active[uid].request("ANSWER_SUBMIT", "ANSWER_ACK", choice=incorrect if uid in wrong else answer,
                                        **params)["status"] == "ok"
         old_main = points[main]
         deduction = old_main//2 if skip else old_main if main_wrong else 0
@@ -117,6 +123,8 @@ def play(clients, ids, db, mode, match_id, db_fault="drop", on_round=None):
         for uid, client in active.items():
             result = client.receive("ROUND_RESULT")["payload"]
             results.append(result)
+            if question_source:
+                assert result["correct_choice"] == answer
             scores = client.receive("SCORE_UPDATED")["payload"]["scores"]
             assert all(p["score"] == points[p["user_id"]] for p in scores)
             assert result["active_count"] == len(active)-len(eliminated)

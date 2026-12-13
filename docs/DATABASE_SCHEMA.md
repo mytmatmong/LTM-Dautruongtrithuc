@@ -19,3 +19,23 @@ Server giữ transaction tới khi tất cả migration và cập nhật version
 ## Truy vấn
 
 Lịch sử dùng `idx_placements_user_match` để tìm kết quả theo tài khoản. Chi tiết lượt dùng khóa chính match/lượt và `idx_game_logs_match_type` để đọc snapshot. Các giá trị truyền từ TCP dùng bind parameter. API chi tiết lượt dùng hàm JSON SQLite, có sẵn mặc định từ SQLite 3.38. BXH lấy `SUM(bring_home)` 64-bit từ kết quả đã chốt, dùng `RANK()` trên tổng giảm dần và phân trang sau. Không có bảng cộng dồn hoặc cache tổng điểm.
+
+## Quan hệ dữ liệu vận hành
+
+```mermaid
+erDiagram
+    USERS ||--o{ LOGIN_SESSIONS : authenticates
+    USERS ||--o{ MATCH_START_MEMBERS : joins
+    MATCHES ||--o{ MATCH_START_MEMBERS : contains
+    MATCHES ||--o{ ROUNDS : runs
+    QUESTIONS o|--o{ ROUNDS : selected_for
+    ROUNDS ||--o{ ANSWERS : records
+    USERS ||--o{ ANSWERS : submits
+    ROUNDS ||--o{ SCORE_TRANSFERS : accounts
+    MATCHES ||--o{ GAME_LOGS : records
+    MATCHES ||--o| MATCH_OUTCOMES : completes
+    MATCHES ||--o{ MATCH_PLACEMENTS : ranks
+    USERS ||--o{ MATCH_PLACEMENTS : earns
+```
+
+`runtime/arena100.db` tồn tại tách khỏi mỗi release. Nguồn câu hỏi được import vào `questions` bằng một transaction sau dry-run. Lịch sử và kết quả dùng schema hiện hành. [Sao lưu và phục hồi](BACKUP_RESTORE_GUIDE.md)

@@ -81,3 +81,36 @@ Nâng schema bằng `user_version`, giữ dữ liệu cũ. Lịch sử và BXH d
 ## Nghiệm thu Prompt 16
 
 Các ca core chạy trên Ubuntu với bản sao nguồn, cổng và data fixture riêng ngoài Git. Kiểm tra trạng thái theo [báo cáo nghiệm thu](P16_BACKEND_ACCEPTANCE_REPORT.md), gồm ca tải 100 người và giới hạn reconnect khi đủ slot. Giữ lại C Engine, CLI và SQLite khi chuyển sang giai đoạn tích hợp.
+
+
+## Prompt 18B — Ngân hàng câu hỏi
+
+SQLite đã có bảng questions và C Server đã dùng chung truy vấn lựa chọn active theo ID cho cả selection và gameplay. Nguồn câu chính thức ở vb/data/questions.json thuộc ignore; không sao chép vào Web. [Audit và CA kiểm thử 18B](P18B_QUESTION_BANK_REPORT.md).
+
+## Prompt 19 — Frontend
+
+Nền tảng Prompt 18 gồm router, WebSocket client, schema, store và debug. Nhiều route trước đây chỉ có panel giữ chỗ. Prompt 19 thay lớp trình bày trên sáu route, giữ socket/store/parser và thêm preview development với dữ liệu mẫu cục bộ. C Server giữ quyền quyết định. Nghiệm thu trận và tải 100 người bằng browser thuộc các mốc sau. [Báo cáo Prompt 19](P19_UI_DESIGN_REPORT.md)
+
+## Prompt 20 — Authentication, Home và BXH
+
+Frontend sử dụng phiên trên route WebSocket chung, chuyển tiếp C Server và đối chiếu trang BXH theo `offset`/`limit`. SQLite xác định kết quả hợp lệ và thứ hạng. [Audit và bằng chứng Prompt 20](P20_AUTH_HOME_LEADERBOARD_REPORT.md)
+
+## Prompt 21 — Phòng chờ
+
+C Server đã có toàn bộ nghiệp vụ phòng liên quan. Khoảng trống Web gồm điều hướng trước khi JOIN được xác nhận, gửi lặp khi đang chờ, nhãn hủy countdown, định lượng chat và bàn giao câu hỏi đầu tiên. Frontend đã đồng bộ các điểm này qua giao thức hiện hành. Bài 101 nhánh 17B xác nhận giới hạn TCP, unit Gateway kiểm tra quota riêng, lớp Lobby có giới hạn thành viên riêng. [Audit, ma trận và bằng chứng](P21_LOBBY_INTEGRATION_REPORT.md)
+
+## Prompt 22 — Gameplay Web
+
+Tiếp tục dùng V1.3 và SQLite hiện hành. Web xử lý ACK có mã lượt, lưu câu qua công bố, hiển thị điểm tuyệt đối và đọc các bản tin kết thúc đúng quyền. Luồng SQLite lỗi có thông báo riêng. [Audit trước và sau tích hợp](P22_GAMEPLAY_INTEGRATION_REPORT.md)
+
+## Prompt 23 — Lịch sử và khôi phục Web
+
+Web đọc bốn mục của API chi tiết hiện hành và hiển thị trạng thái lỗi theo quyền C Server. Phục hồi gắn dấu vết trận với tài khoản và chờ snapshot cùng ACK trên route mới. [Audit Prompt 23](P23_RESULTS_HISTORY_RECONNECT_REPORT.md)
+
+## Prompt 24 — Triển khai và nghiệm thu
+
+Đối chiếu Đề 4, barem, luật và các lớp runtime theo một ma trận. C chạy ở Ubuntu Host-Only, dữ liệu vận hành tách khỏi release và QA. [Truy vết chính thức](FINAL_REQUIREMENTS_TRACEABILITY.md) · [Báo cáo cuối](P24_FINAL_ACCEPTANCE_REPORT.md)
+
+## Prompt 24G — Giao vận và hiệu năng
+
+Đã tái hiện timeout gửi ở C qua Host-Only, với Gateway ghi upstream đóng và FIFO chưa sát trần. Thay đổi cục bộ nằm ở dispatcher C, gộp snapshot JOIN và tuần tự hóa trang History. Bản chính thức và DB vận hành nằm ngoài snapshot QA. [Chẩn đoán](P24G_TRANSPORT_DIAGNOSIS.md) · [Báo cáo 24G](P24G_FINAL_REPORT.md)

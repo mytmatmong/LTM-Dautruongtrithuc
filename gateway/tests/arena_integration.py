@@ -6,9 +6,11 @@ All C processes, databases and fixture questions are owned by the reused tests.
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
-from time import monotonic
+from contextlib import contextmanager
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import websocket
@@ -21,6 +23,26 @@ import test_reconnect_chat_v13 as reconnect
 
 
 gateways = {}
+server_at = history.server_at
+network_original = network.Client
+
+
+def wait_for_idle(server, port):
+    deadline = monotonic() + 8
+    while True:
+        state = network.resources(server, port)
+        if state["threads"] == 3 and state["tcp"] == 0:
+            return
+        if monotonic() >= deadline:
+            raise AssertionError(f"Upstream routes did not drain before stopping C Server: {state}")
+        sleep(.02)
+
+
+@contextmanager
+def drained_server_at(*args, **kwargs):
+    with server_at(*args, **kwargs) as (server, port):
+        yield server, port
+        wait_for_idle(server, port)
 
 
 def endpoint(tcp_port):
@@ -40,13 +62,49 @@ def endpoint(tcp_port):
 
 
 def cleanup():
+    reports = []
     for proc, _ in gateways.values():
         if proc.poll() is None:
             proc.terminate()
         output, _ = proc.communicate(timeout=8)
         for line in output.splitlines():
             print(line, flush=True)
+            report = json.loads(line)
+            if report.get("event") == "shutdown":
+                reports.append(report)
         assert proc.returncode == 0
+    return reports
+
+
+def verify_shutdown(mode, reports, reconnect_count):
+    expected_reports = 0 if mode == "direct" else 2 if mode == "full" else 1
+    assert len(reports) == expected_reports, (mode, len(reports))
+    expected = {}
+    if mode == "capacity":
+        expected = {"UPSTREAM_CLOSED_OR_FULL": 1}
+    elif mode == "reconnect":
+        if reconnect_count < 100:
+            expected["UPSTREAM_CLOSED"] = 1  # C retires the still-open route.
+        resets = len(range(2, min(reconnect_count - 1, 7)))
+        if resets:
+            expected["CLIENT_ABNORMAL_CLOSE"] = resets
+    seen = {}
+    for report in reports:
+        for key in ("activeWS", "activeTCP", "activeRoutes", "bufferedBytes", "overloads"):
+            assert report[key] == 0, (mode, key, report[key])
+        counted = 0
+        for close in report["closes"]:
+            if close["transportError"]:
+                counted += close["count"]
+                reason = close["reason"]
+                seen[reason] = seen.get(reason, 0) + close["count"]
+            else:
+                assert close["reason"] == "CLIENT_CLOSED", (mode, close)
+                assert close["observedCode"] == 1000, (mode, close)
+        assert counted == report["transportErrors"], (mode, report)
+    assert seen == expected, (mode, seen, expected)
+    print(json.dumps({"event": "transport-verdict", "mode": mode,
+                      "shutdowns": len(reports), "expectedErrors": seen, "unexpectedErrors": 0}), flush=True)
 
 
 class WebClient(network.Client):
@@ -60,11 +118,30 @@ class WebClient(network.Client):
         self.largest = self.roster_frames = self.roster_bytes = 0
 
     def close(self):
+        if self.ws.sock is None:
+            return
+        try:
+            self.ws.send_close()
+            deadline = monotonic() + 5
+            while True:
+                remaining = deadline - monotonic()
+                assert remaining > 0, "Gateway did not acknowledge WebSocket close"
+                self.ws.settimeout(remaining)
+                frame = self.ws.recv_frame()
+                if frame.opcode == websocket.ABNF.OPCODE_CLOSE:
+                    assert int.from_bytes(frame.data[:2], "big") == 1000
+                    break
+        finally:
+            self.ws.shutdown()
+
+    def abort(self):
         self.ws.shutdown()
 
     def read_end(self, _size):
-        opcode, _ = self.ws.recv_data()
+        opcode, payload = self.ws.recv_data()
         assert opcode == websocket.ABNF.OPCODE_CLOSE
+        assert payload == b"\x03\xf3UPSTREAM_CLOSED"
+        self.ws.shutdown()
         return b""
 
     def send(self, kind, **fields):
@@ -102,6 +179,7 @@ def capacity():
             assert opcode == websocket.ABNF.OPCODE_CLOSE
             assert int.from_bytes(payload[:2], "big") == 1011
             assert payload[2:] == b"UPSTREAM_CLOSED_OR_FULL"
+            extra.ws.shutdown()
             assert network.resources(server, port)["tcp"] == 100
             print(json.dumps({"at_capacity":100,"extra_ws_close":payload[2:].decode()}),flush=True)
 
@@ -128,9 +206,9 @@ def rtt():
 if __name__ == "__main__":
     mode = sys.argv[1]
     started = monotonic()
-    network_original = network.Client
     if mode != "direct":
         network.Client = history.Client = reconnect.Client = WebClient
+        history.server_at = drained_server_at
     try:
         if mode in ("load", "direct"):
             count = int(sys.argv[2])
@@ -145,7 +223,7 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as path:
                 history.load(Path(path) / "fixture.db")
         elif mode == "reconnect":
-            reconnect.run(int(sys.argv[2]), successor=True)
+            reconnect.run(int(sys.argv[2]), successor=True, before_stop=wait_for_idle)
         elif mode == "capacity":
             capacity()
         elif mode == "rtt":
@@ -154,4 +232,5 @@ if __name__ == "__main__":
             raise ValueError(mode)
         print(json.dumps({"mode":mode,"elapsed_s":round(monotonic()-started,2)}), flush=True)
     finally:
-        cleanup()
+        reports = cleanup()
+    verify_shutdown(mode, reports, int(sys.argv[2]) if mode == "reconnect" else 0)

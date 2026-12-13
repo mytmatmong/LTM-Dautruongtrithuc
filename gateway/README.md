@@ -4,6 +4,8 @@ Gateway Node.js/TypeScript nối từng WebSocket vào một TCP route của C S
 
 ## Chạy cục bộ
 
+Để chạy chung với C Server vận hành Ubuntu và frontend Windows, dùng `./scripts/system.ps1 start-gateway` từ thư mục gốc. `health` kiểm cả HTTP Gateway và bản tin nghiệp vụ qua WS tới C Server. [Runbook](../docs/OPERATION_RUNBOOK.md)
+
 Yêu cầu Node.js 22 trở lên và npm. Từ thư mục `gateway/`:
 
 ```powershell

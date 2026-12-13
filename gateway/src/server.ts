@@ -5,10 +5,22 @@ import {WebSocket, WebSocketServer} from 'ws';
 import type {Config} from './config.js';
 import {FrameReader, requestFrame} from './framing.js';
 
+type RoutePhase = 'CONNECTING' | 'CONNECTED' | 'CLOSING' | 'CLOSED';
+type CloseStats = {
+  phase: 'CONNECTING' | 'CONNECTED';
+  code: number;
+  reason: string;
+  observedCode: number;
+  observedReason: string;
+  transportError: boolean;
+  count: number;
+};
+
 export function createGateway(cfg: Config, dial = createConnection) {
   const metrics = {activeWS: 0, activeTCP: 0, transportErrors: 0, overloads: 0, peakBuffered: 0,
     bufferedBytes: 0, peakRouteBuffered: 0, requestFrames: 0, eventFrames: 0, requestBytes: 0, eventBytes: 0};
   const routes = new Set<{close: () => void; heartbeat: () => void; buffered: () => number; done: Promise<void>}>();
+  const closes = new Map<string, CloseStats>();
   let stopping = false;
   const http = createServer({requestTimeout: 10000, headersTimeout: 5000}, (req, res) => {
     const health = req.method === 'GET' && req.url === '/health';
@@ -41,10 +53,13 @@ export function createGateway(cfg: Config, dial = createConnection) {
     const tcp: Socket = dial({host: cfg.tcpHost, port: cfg.tcpPort});
     tcp.setNoDelay(true);
     const reader = new FrameReader();
-    let state: 'CONNECTING' | 'CONNECTED' | 'CLOSING' | 'CLOSED' = 'CONNECTING';
+    let state: RoutePhase = 'CONNECTING';
     let wsClosed = false, tcpClosed = false, pong = true, connected = false, sawUpstream = false;
     let remaining = cfg.requestsPerSecond, last = performance.now();
     let force: NodeJS.Timeout | undefined;
+    let cause: Omit<CloseStats, 'observedCode' | 'observedReason' | 'count'>;
+    let observedCode = 1006;
+    let observedReason = 'NONE';
     let resolveDone!: () => void;
     const done = new Promise<void>(resolve => { resolveDone = resolve; });
     const pending = () => tcp.writableLength + ws.bufferedAmount;
@@ -53,18 +68,23 @@ export function createGateway(cfg: Config, dial = createConnection) {
       recorded();
     }
     function finish() {
-      if (!wsClosed || !tcpClosed) return;
+      if (!wsClosed || !tcpClosed || state === 'CLOSED') return;
       clearTimeout(force);
       state = 'CLOSED';
+      const key = JSON.stringify([cause.phase, cause.code, cause.reason, observedCode, observedReason]);
+      const previous = closes.get(key);
+      if (previous) previous.count++;
+      else closes.set(key, {...cause, observedCode, observedReason, count: 1});
       routes.delete(route);
       recorded();
       resolveDone();
     }
-    function close(code: number, reason: string) {
+    function close(code: number, reason: string, transportError = code === 1011 || code === 1013 || code === 4001) {
       if (state === 'CLOSING' || state === 'CLOSED') return;
+      cause = {phase: state, code, reason, transportError};
       state = 'CLOSING';
       clearTimeout(connectTimer);
-      if (code === 1011 || code === 1013 || code === 4001) metrics.transportErrors++;
+      if (transportError) metrics.transportErrors++;
       tcp.destroy();
       if (!wsClosed) {
         ws.close(code, reason);
@@ -72,6 +92,12 @@ export function createGateway(cfg: Config, dial = createConnection) {
         force = setTimeout(() => ws.terminate(), 1000);
         force.unref();
       }
+    }
+    function upstreamClose(reason: string) {
+      // ws may already be replying to a peer's close frame. Preserve that
+      // cause even if TCP EOF or a pending write callback arrives first.
+      if (ws.readyState !== WebSocket.OPEN) { tcp.destroy(); return; }
+      close(1011, reason);
     }
     function overload() {
       metrics.overloads++;
@@ -83,7 +109,9 @@ export function createGateway(cfg: Config, dial = createConnection) {
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!pong) return close(4001, 'GATEWAY_HEARTBEAT_TIMEOUT');
         pong = false;
-        ws.ping(undefined, undefined, error => { if (error) close(1011, 'GATEWAY_WS_ERROR'); });
+        ws.ping(undefined, undefined, error => {
+          if (error && ws.readyState === WebSocket.OPEN) close(1011, 'GATEWAY_WS_ERROR');
+        });
       },
       buffered: pending, done
     };
@@ -98,28 +126,28 @@ export function createGateway(cfg: Config, dial = createConnection) {
       metrics.activeTCP++;
     });
     tcp.on('drain', () => { if (state === 'CONNECTED') ws.resume(); meter(); });
-    tcp.on('error', () => close(1011, connected ? 'UPSTREAM_SOCKET_ERROR' : 'UPSTREAM_CONNECT_FAILED'));
+    tcp.on('error', () => upstreamClose(connected ? 'UPSTREAM_SOCKET_ERROR' : 'UPSTREAM_CONNECT_FAILED'));
     tcp.on('end', () => {
-      try { reader.end(); } catch { close(1011, 'UPSTREAM_TRUNCATED_FRAME'); return; }
-      close(1011, sawUpstream ? 'UPSTREAM_CLOSED' : 'UPSTREAM_CLOSED_OR_FULL');
+      try { reader.end(); } catch { upstreamClose('UPSTREAM_TRUNCATED_FRAME'); return; }
+      upstreamClose(sawUpstream ? 'UPSTREAM_CLOSED' : 'UPSTREAM_CLOSED_OR_FULL');
     });
     tcp.on('close', () => {
       if (connected) metrics.activeTCP--;
       tcpClosed = true;
-      close(1011, 'UPSTREAM_CLOSED');
+      upstreamClose('UPSTREAM_CLOSED');
       finish();
     });
     tcp.on('data', (chunk: Buffer) => {
       if (state !== 'CONNECTED') return;
       try {
         reader.push(chunk, frame => {
-          if (ws.readyState !== WebSocket.OPEN) { close(1000, 'CLIENT_CLOSED'); return false; }
+          if (ws.readyState !== WebSocket.OPEN) { tcp.destroy(); return false; }
           if (pending() + frame.length + 10 > cfg.queueBytes) { overload(); return false; }
           sawUpstream = true;
           metrics.eventFrames++;
           metrics.eventBytes += frame.length + 1;
           ws.send(frame, {binary: false}, error => {
-            if (error) close(1011, 'GATEWAY_WS_ERROR');
+            if (error && ws.readyState === WebSocket.OPEN) close(1011, 'GATEWAY_WS_ERROR');
             else if (state === 'CONNECTED' && ws.bufferedAmount < cfg.queueBytes / 4) tcp.resume();
             meter();
           });
@@ -146,22 +174,30 @@ export function createGateway(cfg: Config, dial = createConnection) {
       if (!tcp.write(frame)) ws.pause();
       meter();
     });
-    ws.on('error', () => {
+    ws.on('error', (error: NodeJS.ErrnoException) => {
       // ws sets a protocol close code for malformed frames and excessive payloads.
-      if (ws.readyState === WebSocket.OPEN) close(1011, 'GATEWAY_WS_ERROR');
-      else close(1000, 'CLIENT_CLOSED');
+      if (error.code?.startsWith('WS_ERR_')) {
+        const code = error.code === 'WS_ERR_INVALID_UTF8' ? 1007 :
+          error.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH' ||
+          error.code === 'WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH' ? 1009 : 1002;
+        close(code, 'CLIENT_WS_PROTOCOL_ERROR', false);
+      } else if (ws.readyState === WebSocket.OPEN) close(1011, 'GATEWAY_WS_ERROR');
     });
-    ws.on('close', () => {
+    ws.on('close', (code, reason) => {
       wsClosed = true;
+      observedCode = code;
+      // Peer-provided reason strings are arbitrary and can contain secrets.
+      if (reason.length) observedReason = cause?.reason === reason.toString() ? cause.reason : 'PEER_REASON';
       metrics.activeWS--;
-      close(1000, 'CLIENT_CLOSED');
+      close(code, code === 1006 ? 'CLIENT_ABNORMAL_CLOSE' : 'CLIENT_CLOSED', code === 1006);
       finish();
     });
   }
 
   let shutdown: Promise<void> | undefined;
   return {
-    http, metrics: () => ({...metrics}), close() {
+    http, metrics: () => ({...metrics, activeRoutes: routes.size,
+      closes: [...closes.values()].map(entry => ({...entry}))}), close() {
       if (shutdown) return shutdown;
       stopping = true;
       clearInterval(heart);

@@ -50,8 +50,11 @@ typedef pthread_t thread_t;
 
 typedef struct SendFrame {
   struct SendFrame *next;
+  struct SendFrame *previous;
   size_t length;
+  size_t sent;
   uint64_t queued_at;
+  bool join_snapshot;
   char data[];
 } SendFrame;
 typedef struct {
@@ -62,6 +65,9 @@ typedef struct {
   size_t queued_bytes;
   size_t queued_frames, peak_frames, peak_bytes, dropped_chat;
   uint64_t peak_wait_ns, peak_send_ns;
+#ifndef _WIN32
+  uint64_t retry_after_ns, stalled_since_ns;
+#endif
   SendFrame *head, *tail;
 } ClientContext;
 
@@ -83,6 +89,8 @@ static unsigned g_pending_answers;
 /* Protected by the match lock. Multiple Ready mutations may share a roster. */
 static bool g_ready_roster_pending;
 static bool g_queue_metrics;
+static bool g_request_metrics;
+static bool g_transport_metrics;
 static size_t g_queue_bytes, g_queue_frames, g_peak_bytes, g_peak_frames, g_overloaded_routes;
 
 typedef struct {
@@ -162,6 +170,21 @@ static void cleanup_network(void) {
 
 #define SEND_QUEUE_BYTES (2 * 1024 * 1024)
 #define SEND_TIMEOUT_MS 25
+#ifndef _WIN32
+#define SEND_RETRY_NS UINT64_C(2000000)
+#define SEND_STALL_NS UINT64_C(2000000000)
+
+static void wait_send_retry(void) {
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);
+  until.tv_nsec += (long)SEND_RETRY_NS;
+  if (until.tv_nsec >= 1000000000L) {
+    until.tv_nsec -= 1000000000L;
+    ++until.tv_sec;
+  }
+  pthread_cond_timedwait(&g_send_ready, &g_clients_lock, &until);
+}
+#endif
 
 /* Registry and FIFO ownership are guarded by g_clients_lock. Only the
  * dispatcher writes to sockets. Routing IDs are independent of descriptors. */
@@ -178,7 +201,8 @@ static void clear_frames(ClientContext *ctx) {
   ctx->queued_frames = 0;
 }
 
-static bool enqueue_with_limit(int route, const char *data, size_t cap, int length, bool chat) {
+static bool enqueue_with_limit(int route, const char *data, size_t cap, int length,
+                               bool chat, bool join_snapshot) {
   if (length <= 0 || (size_t)length >= cap || length > NET_MAX_MSG_LEN ||
       data[length - 1] != '\n') {
     fprintf(stderr, "Outgoing JSON frame rejected by serializer\n");
@@ -195,29 +219,42 @@ static bool enqueue_with_limit(int route, const char *data, size_t cap, int leng
       unlock_sync();
       return false;
     }
+    /* Only adjacent, unsent JOIN snapshots for existing members can be
+     * replaced. Never modify a frame the dispatcher may be sending. */
+    SendFrame *older = ctx->tail;
+    if (older && (!join_snapshot || !older->join_snapshot ||
+                  (older == ctx->head && (ctx->writing || older->sent))))
+      older = NULL;
+    size_t new_bytes = ctx->queued_bytes - (older ? older->length : 0) + (size_t)length;
     SendFrame *frame = NULL;
-    if (ctx->queued_bytes + (size_t)length <= SEND_QUEUE_BYTES)
+    if (new_bytes <= SEND_QUEUE_BYTES)
       frame = malloc(sizeof(*frame) + (size_t)length);
     if (!frame) {
-      if (ctx->queued_bytes + (size_t)length > SEND_QUEUE_BYTES) ++g_overloaded_routes;
+      if (new_bytes > SEND_QUEUE_BYTES) ++g_overloaded_routes;
       ctx->failed = true;
       signal_send();
       unlock_sync();
       return false;
     }
     frame->next = NULL;
+    frame->previous = older ? older->previous : ctx->tail;
     frame->length = (size_t)length;
+    frame->sent = 0;
     frame->queued_at = g_queue_metrics ? match_get_server_time_ns() : 0;
+    frame->join_snapshot = join_snapshot;
     memcpy(frame->data, data, frame->length);
-    if (ctx->tail)
-      ctx->tail->next = frame;
+    if (frame->previous)
+      frame->previous->next = frame;
     else
       ctx->head = frame;
     ctx->tail = frame;
-    ctx->queued_bytes += frame->length;
-    g_queue_bytes += frame->length;
-    ++g_queue_frames;
-    ++ctx->queued_frames;
+    g_queue_bytes = g_queue_bytes - ctx->queued_bytes + new_bytes;
+    ctx->queued_bytes = new_bytes;
+    if (older) free(older);
+    else {
+      ++g_queue_frames;
+      ++ctx->queued_frames;
+    }
     if (ctx->queued_bytes > ctx->peak_bytes) ctx->peak_bytes = ctx->queued_bytes;
     if (ctx->queued_frames > ctx->peak_frames) ctx->peak_frames = ctx->queued_frames;
     if (g_queue_bytes > g_peak_bytes) g_peak_bytes = g_queue_bytes;
@@ -231,7 +268,26 @@ static bool enqueue_with_limit(int route, const char *data, size_t cap, int leng
 }
 
 static bool enqueue_frame(int route, const char *data, size_t cap, int length) {
-  return enqueue_with_limit(route, data, cap, length, false);
+  return enqueue_with_limit(route, data, cap, length, false, false);
+}
+
+static void transport_event(const ClientContext *ctx, const char *origin, int error) {
+  if (!g_transport_metrics) return;
+  char address[INET_ADDRSTRLEN] = {0};
+  inet_ntop(AF_INET, &ctx->client_addr.sin_addr, address, sizeof(address));
+  lock_match();
+  int phase = g_active_match.state;
+  int64_t match_id = g_active_match.match_id;
+  unlock_match();
+  lock_sync();
+  int active = g_active_clients;
+  size_t frames = ctx->queued_frames, bytes = ctx->queued_bytes;
+  unlock_sync();
+  fprintf(stderr, "ARENA_TRANSPORT monotonic_ns=%" PRIu64 " route=%d peer=%s:%u"
+          " origin=%s error=%d match=%" PRId64 " phase=%d active=%d frames=%zu bytes=%zu\n",
+          match_get_server_time_ns(), ctx->route, address,
+          (unsigned)ntohs(ctx->client_addr.sin_port), origin, error, match_id, phase,
+          active, frames, bytes);
 }
 
 #ifdef _WIN32
@@ -245,45 +301,85 @@ static void *dispatch_frames(void *unused)
   lock_sync();
   for (;;) {
     ClientContext *ctx = NULL;
+#ifndef _WIN32
+    bool retry_pending = false;
+    uint64_t now = 0;
+#endif
     for (unsigned checked = 0; checked < MAX_CONCURRENT_CLIENTS; ++checked) {
       ctx = g_connections[cursor];
       cursor = (cursor + 1) % MAX_CONCURRENT_CLIENTS;
-      if (ctx && !ctx->retiring && !ctx->stopped && (ctx->head || ctx->failed))
+      if (ctx && !ctx->retiring && !ctx->stopped && (ctx->head || ctx->failed)) {
+#ifndef _WIN32
+        if (!ctx->failed && ctx->retry_after_ns) {
+          if (!now) now = match_get_server_time_ns();
+          if (ctx->retry_after_ns > now) {
+            retry_pending = true;
+            ctx = NULL;
+            continue;
+          }
+        }
+#endif
         break;
+      }
       ctx = NULL;
     }
     if (!ctx) {
+#ifndef _WIN32
+      if (retry_pending) wait_send_retry();
+      else
+#endif
       wait_send();
       continue;
     }
 
-    SendFrame *frame = NULL;
-    uint64_t send_ns = 0;
     bool failed = ctx->failed;
-    if (!failed) {
-      frame = ctx->head;
-      ctx->head = frame->next;
-      if (!ctx->head) ctx->tail = NULL;
-      ctx->queued_bytes -= frame->length;
-      --ctx->queued_frames;
-      g_queue_bytes -= frame->length;
-      --g_queue_frames;
-    }
+    const char *failure_origin = failed ? "queue_rejected" : NULL;
+    int error = 0;
+    SendFrame *frame = failed ? NULL : ctx->head;
+    uint64_t send_ns = 0;
     ctx->writing = true;
     unlock_sync();
 
     if (frame) {
       uint64_t sending = g_queue_metrics ? match_get_server_time_ns() : 0;
-      if (g_queue_metrics) {
+      if (g_queue_metrics && !frame->sent) {
         uint64_t waited = sending - frame->queued_at;
         if (waited > ctx->peak_wait_ns) ctx->peak_wait_ns = waited;
       }
-      failed = net_send_all_timed(ctx->client_sock, frame->data, frame->length,
-                                  SEND_TIMEOUT_MS) != NET_STATUS_OK;
+#ifdef _WIN32
+      NetStatus sent = net_send_all_timed(ctx->client_sock, frame->data, frame->length, SEND_TIMEOUT_MS);
+      failed = sent != NET_STATUS_OK;
+      if (failed) {
+        error = sent == NET_STATUS_EOF ? 0 : WSAGetLastError();
+        failure_origin = "dispatcher_send";
+      } else frame->sent = frame->length;
+#else
+      /* Keep the head frame pinned until all bytes are sent. A full TCP
+       * buffer yields to the other routes without releasing socket ownership. */
+      ssize_t sent = send(ctx->client_sock, frame->data + frame->sent,
+                          frame->length - frame->sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (sent > 0) {
+        frame->sent += (size_t)sent;
+        ctx->retry_after_ns = ctx->stalled_since_ns = 0;
+      } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        uint64_t blocked_at = match_get_server_time_ns();
+        ctx->retry_after_ns = blocked_at + SEND_RETRY_NS;
+        if (!ctx->stalled_since_ns) ctx->stalled_since_ns = blocked_at;
+        if (blocked_at - ctx->stalled_since_ns >= SEND_STALL_NS) {
+          failed = true;
+          error = ETIMEDOUT;
+          failure_origin = "dispatcher_stalled";
+        }
+      } else {
+        failed = true;
+        error = sent < 0 ? errno : 0;
+        failure_origin = "dispatcher_send";
+      }
+#endif
       if (g_queue_metrics) send_ns = match_get_server_time_ns() - sending;
-      free(frame);
     }
     if (failed) {
+      transport_event(ctx, failure_origin, error);
 #ifdef _WIN32
       shutdown(ctx->client_sock, SD_BOTH);
 #else
@@ -297,6 +393,15 @@ static void *dispatch_frames(void *unused)
       ctx->failed = true;
       ctx->stopped = true;
       clear_frames(ctx);
+    } else if (frame && frame->sent == frame->length) {
+      ctx->head = frame->next;
+      if (ctx->head) ctx->head->previous = NULL;
+      else ctx->tail = NULL;
+      ctx->queued_bytes -= frame->length;
+      --ctx->queued_frames;
+      g_queue_bytes -= frame->length;
+      --g_queue_frames;
+      free(frame);
     }
     ctx->writing = false;
     signal_send();
@@ -365,14 +470,20 @@ static bool remove_route_player(int route) {
   return false;
 }
 
-static void enqueue_lobby_update(void) {
+static void enqueue_lobby_snapshot(int joining_route) {
   g_ready_roster_pending = false;
   char payload[NET_MAX_MSG_LEN + 1];
-  int routes[MAX_MATCH_PLAYERS];
   int length = match_build_lobby_updated(&g_active_match, payload, sizeof(payload));
-  int count = g_active_match.player_count;
-  for (int i = 0; i < count; ++i) routes[i] = g_active_match.players[i].socket_fd;
-  enqueue_group(routes, count, payload, sizeof(payload), length);
+  for (int i = 0; i < g_active_match.player_count; ++i) {
+    int route = g_active_match.players[i].socket_fd;
+    if (route >= 0)
+      enqueue_with_limit(route, payload, sizeof(payload), length, false,
+                         joining_route >= 0 && route != joining_route);
+  }
+}
+
+static void enqueue_lobby_update(void) {
+  enqueue_lobby_snapshot(-1);
 }
 
 /* Called under the match lock. Neither registry nor DB code takes it while
@@ -1206,7 +1317,7 @@ static const char *send_chat(int route, int64_t uid, const char *token, const ch
   for (int i = 0; i < count; ++i)
     if (players[i].socket_fd >= 0 &&
         (players[i].status == PLAYER_STATUS_ACTIVE || players[i].status == PLAYER_STATUS_LOBBY))
-      enqueue_with_limit(players[i].socket_fd, frame, sizeof(frame), len, true);
+      enqueue_with_limit(players[i].socket_fd, frame, sizeof(frame), len, true, false);
   return NULL;
 }
 
@@ -1245,7 +1356,9 @@ static void history_request(AuthMsgType type, int route, int64_t bound_uid,
   int limit, offset;
   uint64_t match_id = 0;
   DbReadKind kind = type == MSG_TYPE_GET_MATCH_HISTORY ? DB_HISTORY : DB_LEADERBOARD;
+  uint64_t waiting_at = g_request_metrics ? match_get_server_time_ns() : 0;
   lock_db();
+  uint64_t locked_at = g_request_metrics ? match_get_server_time_ns() : 0;
   int64_t uid = 0;
   bool authorized = bound_uid > 0 && token[0] && strcmp(token,bound_token) == 0 &&
       db_session_validate(g_db,token,&uid,NULL,0) == DB_SUCCESS && uid == bound_uid;
@@ -1273,11 +1386,16 @@ static void history_request(AuthMsgType type, int route, int64_t bound_uid,
     }
   }
   unlock_db();
+  uint64_t done_at = g_request_metrics ? match_get_server_time_ns() : 0;
   int length = error ? lobby_reply(frame,sizeof(frame),response,error) :
       snprintf(frame,sizeof(frame),"{\"type\":\"%s\",\"status\":\"ok\",\"payload\":%s}\n",response,page);
   if (length < 0 || (size_t)length >= sizeof(frame) || length > NET_MAX_MSG_LEN)
     length = lobby_reply(frame,sizeof(frame),response,"PAGE_TOO_LARGE");
   enqueue_frame(route,frame,sizeof(frame),length);
+  if (g_request_metrics)
+    fprintf(stderr, "ARENA_REQUEST type=%s route=%d db_wait_ns=%" PRIu64
+            " db_ns=%" PRIu64 " frame_ns=%" PRIu64 "\n", response, route,
+            locked_at - waiting_at, done_at - locked_at, match_get_server_time_ns() - done_at);
 }
 
 static void process_client_message(int route, const char *raw_msg,
@@ -1472,7 +1590,7 @@ static void process_client_message(int route, const char *raw_msg,
           if (g_postgame[i].user_id == val_uid) g_postgame[i].socket_fd = -1;
         *thread_user_id = val_uid;
         snprintf(thread_session_id, 64, "%s", token);
-        enqueue_lobby_update();
+        enqueue_lobby_snapshot(route);
       }
       unlock_match();
       return;
@@ -1483,12 +1601,17 @@ static void process_client_message(int route, const char *raw_msg,
     lobby_session(raw_msg, thread_session_id, token, sizeof(token));
     int64_t uid = 0;
     char user[64];
+    bool profile = g_request_metrics && type == MSG_TYPE_SET_READY;
+    uint64_t waiting_at = profile ? match_get_server_time_ns() : 0;
     lock_db();
+    uint64_t db_at = profile ? match_get_server_time_ns() : 0;
     bool authorized = token[0] &&
         db_session_validate(g_db, token, &uid, user, sizeof(user)) == DB_SUCCESS;
     unlock_db();
 
+    uint64_t match_wait_at = profile ? match_get_server_time_ns() : 0;
     lock_match();
+    uint64_t match_at = profile ? match_get_server_time_ns() : 0;
     const MatchPlayer *member = authorized ?
         match_lobby_member(&g_active_match, uid, route, token) : NULL;
     if (type == MSG_TYPE_START_GAME) {
@@ -1542,6 +1665,11 @@ static void process_client_message(int route, const char *raw_msg,
       }
     }
     unlock_match();
+    if (profile)
+      fprintf(stderr, "ARENA_REQUEST type=SET_READY_RESULT route=%d db_wait_ns=%" PRIu64
+              " db_ns=%" PRIu64 " match_wait_ns=%" PRIu64 " match_ns=%" PRIu64 "\n", route,
+              db_at - waiting_at, match_wait_at - db_at, match_at - match_wait_at,
+              match_get_server_time_ns() - match_at);
     return;
   } else if (type == MSG_TYPE_SELECTION_ANSWER) {
     char token[64] = {0};
@@ -1729,10 +1857,17 @@ static void *handle_client_thread(void *arg)
         unlock_match();
       }
     } else if (status == NET_STATUS_EOF) {
+      transport_event(ctx, "worker_recv_eof", 0);
       printf("[Thread %s:%u] Client đã chủ động ngắt kết nối.\n", client_ip,
              (unsigned)client_port);
       break;
     } else {
+#ifdef _WIN32
+      int network_error = status == NET_STATUS_ERR_SOCKET ? WSAGetLastError() : 0;
+#else
+      int network_error = status == NET_STATUS_ERR_SOCKET ? errno : 0;
+#endif
+      transport_event(ctx, "worker_recv_error", network_error);
       fprintf(stderr, "[Thread %s:%u] Lỗi I/O socket (status=%d).\n", client_ip,
               (unsigned)client_port, status);
       break;
@@ -1788,6 +1923,8 @@ int main(int argc, char *argv[]) {
     bind_ip = argv[3];
   }
   g_queue_metrics = getenv("ARENA_QA_METRICS") != NULL;
+  g_request_metrics = getenv("ARENA_QA_REQUEST_METRICS") != NULL;
+  g_transport_metrics = getenv("ARENA_QA_TRANSPORT") != NULL;
 
   init_network();
 

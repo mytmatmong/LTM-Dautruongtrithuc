@@ -1,6 +1,12 @@
-import { Suspense, lazy, useEffect } from 'react'
-import { Link, Navigate, NavLink, Outlet, createBrowserRouter } from 'react-router-dom'
-import { Radio, Swords } from 'lucide-react'
+import { Suspense, lazy, useEffect, useRef, useState } from 'react'
+import { Link, Navigate, Outlet, createBrowserRouter, useLocation, useNavigate } from 'react-router-dom'
+import { AppHeader } from '../components/layout'
+import { Button, Card, ErrorState, Toast } from '../components/ui'
+import { AuthPage } from '../pages/Account'
+import { GamePage, LobbyPage, ResultsPage } from '../pages/Arena'
+import { HomePage, LeaderboardPage, RulesView } from '../pages/Portal'
+import { HistoryPage, MatchDetailPage } from '../pages/MatchArchive'
+import { RecoveryPage } from '../pages/Recovery'
 import { arenaSocket } from '../services/websocket/instance'
 import { useArena } from '../stores/arena'
 import { guardRedirect } from './access'
@@ -8,88 +14,116 @@ import { guardRedirect } from './access'
 const devRoute = import.meta.env.DEV
   ? [{ path: '/dev/connection', Component: lazy(() => import('../pages/ConnectionDebug')) }]
   : []
-
-const statusText = {
-  DISCONNECTED: 'Đã ngắt', CONNECTING: 'Đang kết nối', CONNECTED: 'Đã kết nối',
-  RECONNECTING: 'Đang kết nối lại', ERROR: 'Mất kết nối',
-}
+const previewRoute = import.meta.env.DEV ? [{
+  path: '/dev/ui-preview/:screen?', Component: lazy(() => import('../pages/Preview')),
+}] : []
 
 function Layout() {
   useEffect(() => arenaSocket.acquire(), [])
   const status = useArena(state => state.connection)
   const username = useArena(state => state.auth?.username)
-  return (
-    <>
-      <a className="skip-link" href="#main">Bỏ qua điều hướng</a>
-      <header className="app-header">
-        <div className="shell header-row">
-          <Link className="brand" to="/"><Swords size={20} aria-hidden="true" />Đấu trường 100</Link>
-          <nav aria-label="Điều hướng chính">
-            <NavLink to="/" end>Trang chủ</NavLink>
-            <NavLink to="/leaderboard">Bảng xếp hạng</NavLink>
-            <NavLink to="/history">Lịch sử</NavLink>
-            <NavLink to="/lobby">Phòng chờ</NavLink>
-          </nav>
-          <span role="status" className="status"><Radio size={16} aria-hidden="true" />{statusText[status]}</span>
-        </div>
-      </header>
-      <main className="shell py-12" id="main">
-        <div className="account">
-          {username ? <span>{username}</span> : <><Link to="/login">Đăng nhập</Link><Link to="/register">Đăng ký</Link></>}
-          {import.meta.env.DEV && <Link to="/dev/connection">Kiểm thử kết nối</Link>}
-        </div>
-        <Suspense fallback={<p role="status">Đang tải…</p>}><Outlet /></Suspense>
-      </main>
-    </>
-  )
+  const transportError = useArena(state => state.transportError)
+  const notice = useArena(state => state.sessionNotice)
+  const [logoutPending, setLogoutPending] = useState(false)
+  const logoutListener = useRef<() => void>(undefined)
+  useEffect(() => () => logoutListener.current?.(), [])
+  const navigate = useNavigate()
+  const location = useLocation()
+  const inGame = location.pathname === '/game'
+  const eligibleGame = useArena(state => state.game?.eligible ? state.game.id : undefined)
+  const departed = useArena(state => state.departure?.id)
+  const finished = useArena(state => state.final?.match_id)
+  const openedGame = useRef<number>(undefined)
+  useEffect(() => {
+    if (eligibleGame === openedGame.current) return
+    openedGame.current = eligibleGame
+    if (eligibleGame !== undefined && !inGame) navigate('/game', { replace: true })
+  }, [eligibleGame, inGame, navigate])
+  const lastExit = useRef<number>(undefined)
+  useEffect(() => {
+    const exit = finished ?? departed
+    if (exit === undefined || exit === lastExit.current) return
+    lastExit.current = exit
+    navigate(finished === undefined ? '/' : '/results', { replace: true })
+  }, [departed, finished, navigate])
+  const debug = import.meta.env.DEV && location.pathname === '/dev/connection'
+  const account = location.pathname === '/login' || location.pathname === '/register'
+  function logout() {
+    if (logoutListener.current) return
+    if (!arenaSocket.send({ type: 'LOGOUT' })) {
+      arenaSocket.disconnect()
+      useArena.setState({ sessionNotice: 'Đã thoát trên trình duyệt. Chưa nhận xác nhận đăng xuất từ máy chủ.' })
+      arenaSocket.connect()
+      return
+    }
+    setLogoutPending(true)
+    logoutListener.current = useArena.subscribe((state, previous) => {
+      const reply = state.received !== previous.received && state.lastEvent === 'LOGOUT_RESULT'
+      if (!reply && state.connection === 'CONNECTED') return
+      logoutListener.current?.()
+      logoutListener.current = undefined
+      setLogoutPending(false)
+      if (!reply || (state.requestError && state.auth)) {
+        if (state.auth && state.connection === 'CONNECTED') arenaSocket.disconnect()
+        useArena.setState({ sessionNotice: 'Đã thoát trên trình duyệt. Chưa nhận xác nhận đăng xuất từ máy chủ.' })
+      }
+    })
+  }
+  return <>
+    <a className="skip-link" href="#main">Bỏ qua điều hướng</a>
+    <AppHeader status={status} username={username} logoutPending={logoutPending}
+      logout={username && !debug ? logout : undefined} />
+    <main className="shell view-main" id="main" tabIndex={-1}>
+      {!debug && !account && (transportError || notice) && <div className="session-feedback">
+        {transportError && <ErrorState text={transportError} retry={() => arenaSocket.connect()} />}
+        {notice && <Toast>{notice}</Toast>}
+      </div>}
+      {!debug && !account && !transportError && status === 'DISCONNECTED' &&
+        <div className="session-feedback"><Button onClick={() => arenaSocket.connect()}>Kết nối lại</Button></div>}
+      <Suspense fallback={<p role="status">Đang tải…</p>}><Outlet /></Suspense>
+      {import.meta.env.DEV && <footer className="dev-links"><Link to="/dev/connection">Kiểm thử kết nối</Link></footer>}
+    </main>
+  </>
 }
 
 function RequireSession({ game = false }: { game?: boolean }) {
+  const location = useLocation()
   const authorized = useArena(state => state.auth !== undefined)
   const eligible = useArena(state => state.game?.eligible === true)
+  const finished = useArena(state => !!state.final)
+  const departed = useArena(state => !!state.departure)
+  const awaitingHome = useArena(state => state.game !== undefined && !state.game.eligible)
+  if (authorized && game && finished) return <Navigate to="/results" replace />
+  if (authorized && game && departed) return <Navigate to="/" replace />
+  if (authorized && game && awaitingHome) return <Outlet />
   const redirect = guardRedirect(authorized, eligible, game)
-  return redirect ? <Navigate to={redirect} replace /> : <Outlet />
+  const archiveTarget = redirect === '/login' && /^\/history(?:\/\d+)?$/.test(location.pathname)
+    ? location.pathname + location.search : undefined
+  return redirect ? <Navigate to={redirect} replace state={archiveTarget ? { next: archiveTarget } : undefined} /> : <Outlet />
 }
 
-function Panel({ title, children }: { title: string; children?: React.ReactNode }) {
-  return <section className="panel"><h1>{title}</h1>{children}</section>
-}
-
-function Home() {
-  return <Panel title="Đấu trường 100"><p>Phòng thi trắc nghiệm trực tuyến cho 2–100 người.</p>
-    <div className="actions"><Link className="button primary" to="/lobby">Mở phòng chờ</Link>
-      <Link className="button" to="/leaderboard">Xem bảng xếp hạng</Link></div>
-  </Panel>
-}
-
-function AuthPage({ register = false }: { register?: boolean }) {
-  return <Panel title={register ? 'Đăng ký' : 'Đăng nhập'}>
-    <p>Trang tài khoản đang được chuẩn bị.</p>
-    {import.meta.env.DEV && <Link to="/dev/connection">Mở kiểm thử kết nối</Link>}
-  </Panel>
-}
-
-function Leaderboard() {
-  return <Panel title="Bảng xếp hạng"><p>Dữ liệu xếp hạng được cung cấp bởi máy chủ.</p></Panel>
-}
-
-export const router = createBrowserRouter([{
-  Component: Layout,
-  children: [
-    { index: true, Component: Home },
-    { path: '/login', element: <AuthPage /> },
-    { path: '/register', element: <AuthPage register /> },
-    { path: '/leaderboard', Component: Leaderboard },
-    { Component: RequireSession, children: [
-      { path: '/history', element: <Panel title="Lịch sử thi đấu" /> },
-      { path: '/history/:matchId', element: <Panel title="Chi tiết trận đấu" /> },
-      { path: '/lobby', element: <Panel title="Phòng chờ" /> },
-      { path: '/results', element: <Panel title="Kết quả trận đấu" /> },
-    ] },
-    { element: <RequireSession game />, children: [
-      { path: '/game', element: <Panel title="Trận đấu" /> },
-    ] },
-    ...devRoute,
-    { path: '*', element: <Panel title="Không tìm thấy trang"><Link to="/">Về trang chủ</Link></Panel> },
-  ],
-}])
+export const router = createBrowserRouter([
+  ...previewRoute,
+  {
+    Component: Layout,
+    children: [
+      { index: true, Component: HomePage },
+      { path: '/login', element: <AuthPage /> },
+      { path: '/register', element: <AuthPage register /> },
+      { path: '/leaderboard', Component: LeaderboardPage },
+      { path: '/rules', Component: RulesView },
+      { Component: RequireSession, children: [
+        { path: '/history', Component: HistoryPage },
+        { path: '/history/:matchId', Component: MatchDetailPage },
+        { path: '/reconnect', Component: RecoveryPage },
+        { path: '/lobby', Component: LobbyPage },
+        { path: '/results', Component: ResultsPage },
+      ] },
+      { element: <RequireSession game />, children: [
+        { path: '/game', Component: GamePage },
+      ] },
+      ...devRoute,
+      { path: '*', element: <Card className="rules"><h1>Không tìm thấy trang</h1><Link to="/">Về trang chủ</Link></Card> },
+    ],
+  },
+])

@@ -34,6 +34,9 @@ class Client:
         self.stream.close()
         self.socket.close()
 
+    def abort(self):
+        self.close()
+
     def send(self, kind, **fields):
         if self.token:
             fields["session_id"] = self.token
@@ -143,12 +146,18 @@ def exercise(proc, port, db, count, stack, selection_mode, selection_only, gamep
     admissions = [join(clients[0])] + parallel(join, clients[1:])
     assert sorted(n for n, _ in admissions) == list(range(1, count + 1))
     for client, (first, _) in zip(clients, admissions):
-        for expected in range(first, count + 1):
+        previous = first - 1
+        while previous < count:
             update = client.receive("LOBBY_UPDATED")
-            assert update["player_count"] == len(update["players"]) == expected
+            size = update["player_count"]
+            assert len(update["players"]) == size
+            if previous == first - 1:
+                assert size == first
+            assert previous < size <= count
             roster = {p["user_id"]: p["username"] for p in update["players"]}
-            assert len(roster) == expected
+            assert len(roster) == size
             assert all(expected_players.get(uid) == name for uid, name in roster.items())
+            previous = size
         assert roster == expected_players
     snapshot = resources(proc, port)
     elapsed = time.monotonic() - start

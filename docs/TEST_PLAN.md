@@ -105,3 +105,70 @@ Chạy npm test trong gateway/ để kiểm tra config, framing UTF-8, thứ t�
 ## Prompt 18 — Nền tảng frontend
 
 Chạy npm run lint, npm run typecheck, npm test, npm run build và npm run test:e2e trong frontend/. Unit dùng mock WebSocket cho lifecycle, Strict Mode, event cũ, số lớn, snapshot và logout. Chromium kiểm tra route guard, một WebSocket cho Strict Mode, auth/JOIN/GET_LOBBY/BXH/logout với C Server thật và production preview. [Quy trình test](../frontend/README.md).
+
+## Prompt 17B — Transport và shutdown
+
+Trên Ubuntu, build C Server và Gateway, chạy unit Gateway, rồi chạy tuần tự `python3 gateway/tests/arena_integration.py <args>` từ root với `load 2`, `load 10`, `load 25`, `load 50`, `load 75`, `load 100`, `full`, `reconnect 4`, `capacity`, `database`, `rtt` và `direct 100`. Dùng `NODE_BINARY` nếu Node nằm ngoài PATH. Chuẩn bị `websocket-client` trong môi trường test như Prompt 17.
+
+Bắt buộc mọi event `shutdown` có `activeWS=0`, `activeTCP=0`, `activeRoutes=0`, `bufferedBytes=0` và `overloads=0`. `full` có hai shutdown, `direct 100` không chạy Gateway. Các ca capacity/reconnect phải khớp số lượng và reason đã xác định. Runner đọc breakdown `closes` và đối chiếu với `transportErrors` trước khi trả mã 0. Giữ các lỗi dự kiến trong số liệu để phát hiện lỗi dư. [Báo cáo Prompt 17B](P17B_GATEWAY_TRANSPORT_REPORT.md)
+
+
+## Prompt 18B — Ngân hàng câu hỏi
+
+QB01–QB25 dùng vb/tests/test_question_bank.py với nguồn riêng. Trên Ubuntu chạy --mode data, --mode exhaust, --mode empty, --mode elim --players N --ws và --mode transfer --players 100 --ws. Test đọc đáp án từ dữ liệu server-side, kiểm tra thông điệp công khai và SQLite. [Lệnh đầy đủ](QUESTION_BANK.md).
+
+## Prompt 19 — Visual QA và hồi quy frontend
+
+Chạy `npm ci`, lint, typecheck, unit và build trong `frontend/`. Playwright `ui-preview.spec.ts` phủ UI01–UI26 bằng dữ liệu mẫu, gồm 36 tổ hợp màn hình/viewport và ảnh chụp. `browser.spec.ts` phủ UI27 bằng Chromium, Gateway Windows và C Server QA trên Ubuntu, gồm auth, roster, Ready, BXH, logout, dọn WebSocket và route production. [Lệnh chạy](../frontend/README.md) · [Ma trận nghiệm thu](P19_UI_DESIGN_REPORT.md)
+
+## Prompt 20 — Authentication, Home và BXH
+
+Ma trận 52 mã chạy với Chromium, transport mô phỏng riêng và Gateway/C Server thật trên SQLite QA. Sau nhóm Prompt 20, chạy lại `browser.spec.ts` và `ui-preview.spec.ts` để kiểm tra UI01–UI27. [Báo cáo và lệnh chạy](P20_AUTH_HOME_LEADERBOARD_REPORT.md)
+
+## Prompt 21 — Tích hợp phòng chờ
+
+- Chạy `p21-lobby.spec.ts` qua năm C Server QA riêng để kiểm tra hai hoặc ba browser context, mất kết nối, tải hỗn hợp 2 Chromium + 98 bot và JOIN từ route chưa xác thực.
+- Chạy `p21-transport.spec.ts` để chủ động đổi thứ tự ACK/roster, đóng socket đang chờ Ready và gửi tick từ lượt đếm ngược cũ. Preview tiếp tục có bộ UI01–UI27 riêng.
+- Chạy tuần tự `gateway/tests/p21_lobby_load.py` ở 2, 10, 25, 50, 75, 100 và 101. Kiểm tra JOIN/Ready, roster hội tụ, một lần mở trận, câu hỏi đầu tiên, dọn route và kết nối thay thế sau khi có slot. Giữ số lỗi giao vận có chủ đích trong bộ đếm.
+- Đo độ trễ, tài nguyên, kiểm SQLite QA và rà bundle production. Chạy hồi quy Prompt 18–20 trước khi ghi kết quả. [Ma trận JOIN/LOB/START/CHAT/FLOW, fixture và lệnh](P21_LOBBY_INTEGRATION_REPORT.md)
+
+## Prompt 22 — Gameplay Web
+
+- Chạy `p22-gameplay.spec.ts` trên SQLite QA, qua Chromium, Gateway và C thật. Bao phủ chọn lại, timeout, skip, chuyển MAIN, chu kỳ 20 lượt, lượt 21, kết thúc và ca hỗn hợp 100 người.
+- Chạy `p22-transport.spec.ts` để chủ động chèn ACK trễ, đổi giờ hệ thống và trì hoãn timer. Dữ liệu Browser QA mô phỏng dành riêng cho kiểm thử.
+- Chạy `test_question_bank.py --mode elim --players <mức> --ws` tuần tự qua sáu mức. Đối chiếu kết quả chốt trong SQLite, thứ hạng, quyền nhận, số kết nối và tài nguyên dọn sau ca. [Báo cáo Prompt 22](P22_GAMEPLAY_INTEGRATION_REPORT.md)
+
+## Prompt 23 — Kết quả, lịch sử và reconnect
+
+- Chạy `p23-real.spec.ts` với listener QA riêng cho khôi phục trước/sau ACK, skip, đổi MAIN, quyền đọc lịch sử, restart và ca hỗn hợp 100 người.
+- Chạy reconnect Gateway tuần tự 2–100, kiểm SQLite, theo dõi loại lỗi giao vận và xác minh route đã trả slot. Ca O05 quan sát giới hạn khi route cũ vẫn giữ slot.
+- Rà hồi quy 18–22, snapshot và bundle production. [Ma trận 68 mã](P23_RESULTS_HISTORY_RECONNECT_REPORT.md)
+
+## Prompt 24 — Nghiệm thu cuối hệ thống
+
+Kiểm tra triển khai từng lớp, hồi quy C/Gateway/Chromium, 6 nấc WebSocket, tải Chromium tăng dần, soak Web thật tối thiểu 1.800 giây, SQLite và vận hành backup/restore. Người dùng cập nhật tiêu chí Prompt 24 xuống 30 phút ngày 12/12/2026. Soak chốt trận đang diễn ra trước khi dừng. Tất cả fixture và đo tải dùng DB QA. Xem [ma trận 69 mã](FINAL_SYSTEM_TEST_REPORT.md) và [hiệu năng](SYSTEM_PERFORMANCE_REPORT.md).
+
+Để tái hiện soak hoặc tải Chromium, dùng bản sao source và SQLite QA mới. Trên Ubuntu, chạy binary C với cổng loopback riêng và file `p22-qa-<port>.db`. Khi schema đã có, chạy `python3 vb/tests/p22_seed_gameplay.py <đường-dẫn-DB-QA>`. Mở tunnel SSH cho cổng tương ứng. Windows dùng các cổng Web/Gateway QA, build frontend theo `VITE_WS_URL` của Gateway QA, build Gateway và đặt `TCP_HOST=127.0.0.1`.
+
+```powershell
+$env:ARENA_E2E_GATEWAY_PORT = '33724'
+$env:ARENA_E2E_PREVIEW_PORT = '34724'
+$env:ARENA_E2E_DEV_PORT = '35724'
+$env:VITE_WS_URL = 'ws://127.0.0.1:33724/ws'
+$env:TCP_HOST = '127.0.0.1'
+$env:P24_SOAK_TCP = '43531'
+$env:P24_SOAK_SECONDS = '1800'
+$env:P24_SOAK_PLAYERS = '100'
+npm.cmd run build
+npm.cmd run test:e2e -- p24-soak.spec.ts --workers=1
+```
+
+Đặt `P24_BROWSER_TCP` tới database QA khác và `P24_CHROMIUM_COUNT` theo nấc khi chạy `p24-browser-load.spec.ts`. Mỗi nấc dùng context độc lập, đăng ký, đăng nhập, JOIN, Ready và gửi đáp án từ UI. Các ca 100 chạy tuần tự. Sau khi chạy, giữ log exit và đối chiếu SQLite trước khi dọn QA.
+
+Ca đối chứng Gateway Ubuntu đặt thêm `P24_SOAK_GATEWAY_SNAPSHOT=/home/van/LTM-Arena100-p24/run.<id>`. Chuẩn bị C và `gateway/dist` trong snapshot, với dependency theo lockfile, Node QA ở đường dẫn đã nêu trong runner và cổng TCP loopback tại Ubuntu. Tunnel forward riêng cổng WS của Gateway Ubuntu về Windows. Runner gọi Gateway QA qua SSH BatchMode và trao đổi lệnh kiểm metrics/shutdown bằng stdin/stdout.
+
+### Prompt 24G
+
+Kiểm tra ba lượt JOIN burst đủ 100 và ba lượt JOIN theo nhóm 12 trên Gateway Windows–Ubuntu Host-Only. Chạy ba trận 100 người liên tiếp và xác nhận SQLite trước khi bắt đầu soak. So sánh Ready và History trước/sau tối thiểu ba lần với từng đường TCP và WebSocket, dùng cùng runner và cùng cỡ dữ liệu.
+
+Soak 24G dùng `P24_SOAK_SECONDS=600`, `P24_SOAK_PLAYERS=100`, `TCP_HOST=192.168.56.102` và `P24_SOAK_TCP` đặt tới cổng C QA Host-Only. Đặt `P24G_OFFICIAL_BANK` tới bản ngân hàng riêng có checksum đã duyệt và import vào DB QA tương ứng. Runner Windows xuất checkpoint khi đủ tải, ghi các trận và dừng sau khi chốt trận đang diễn ra ở mốc đủ 600 giây. Lấy mẫu tài nguyên mỗi phút, ghi thông báo ở đầu, phút 5 và phút 10. Đối chiếu `integrity_check`, `foreign_key_check`, 0 trận ACTIVE và 0 route, socket, byte chờ sau dừng. [Báo cáo soak](P24G_SOAK_REPORT.md)

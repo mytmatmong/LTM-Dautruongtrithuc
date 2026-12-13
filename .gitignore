@@ -11,18 +11,20 @@ build/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite-journal
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
-runtime/*.sqlite
-runtime/*.sqlite3
+/runtime/
 *.log
 
-# Temporary directories
+# Temporary directories and files
 -p/
+*.tmp
 
 # OS / Editor files
 .vscode/
@@ -61,6 +63,18 @@ test-results/
 id_rsa
 id_ed25519
 *.pem
+*.key
 
-# Local AI skills
+# Local AI skills and instructions
 .agents/
+/Agent_Guide/
+/AGENTS.md
+
+# Submission archives
+*.zip
+*.rar
+*.7z
+
+# Official server-side question bank
+# Allow the official question bank to be committed
+!/vb/data/questions.json

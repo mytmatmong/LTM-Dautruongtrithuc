@@ -342,6 +342,8 @@ Server giữ một roster tối đa 100 thành viên, một chủ phòng và t�
 
 `SET_READY_RESULT` xác nhận từng yêu cầu. `LOBBY_UPDATED` là snapshot đầy đủ. Server có thể gộp các thay đổi Ready gần nhau trong nhịp timer 100 ms rồi phát roster mới nhất. Các thao tác làm đổi roster hoặc pha vẫn phát snapshot theo luồng xử lý của chúng. Client cần cập nhật toàn bộ roster từ snapshot và dùng `GET_LOBBY` nếu cần đọc ngay trạng thái hiện hành.
 
+Khi nhiều người JOIN gần nhau, hai snapshot JOIN liên tiếp đang chờ gửi cho một thành viên đã có trong phòng có thể được gộp thành snapshot mới nhất. ACK và snapshot của chính người vừa JOIN vẫn được giữ. FIFO giữ nguyên thứ tự của các frame đã bắt đầu gửi, phản hồi riêng và sự kiện chuyển pha.
+
 | Bản tin | Chiều | Dữ liệu và điều kiện |
 | --- | --- | --- |
 | JOIN_LOBBY / JOIN_LOBBY_RESULT | C → S / S → C | Phiên hợp lệ gắn vào chính socket, chưa là thành viên và chỉ ở WAITING. Thành công cấp số ngẫu nhiên còn trống và Ready=false. Lỗi thuộc `error.code`. |

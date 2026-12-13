@@ -30,6 +30,8 @@ async function setup(t, handler = () => {}, overrides = {}, dial) {
     await new Promise(resolve => mock.close(resolve));
     assert.equal(gateway.metrics().activeWS, 0);
     assert.equal(gateway.metrics().activeTCP, 0);
+    assert.equal(gateway.metrics().activeRoutes, 0);
+    assert.equal(gateway.metrics().bufferedBytes, 0);
   });
   return {gateway, port, url: `ws://127.0.0.1:${port}/ws`};
 }
@@ -124,6 +126,10 @@ test('message validation, payload limit, retry-free connect timeout and refused'
   const result = await once(client(refused.url),'close');
   assert.equal(result[0],1011);
   assert.equal(result[1].toString(),'UPSTREAM_CONNECT_FAILED');
+  await refused.gateway.close();
+  assert.deepEqual(refused.gateway.metrics().closes, [{phase:'CONNECTING', code:1011,
+    reason:'UPSTREAM_CONNECT_FAILED', observedCode:1011, observedReason:'UPSTREAM_CONNECT_FAILED',
+    transportError:true, count:1}]);
 });
 
 test('bounded route closes on oversized enqueue and keeps a second route alive', {timeout:5000}, async t => {
@@ -184,4 +190,30 @@ test('paused WebSocket reader resumes ordered events while another route respond
   paused.resume();
   await all;
   assert.deepEqual(reads,lines);
+});
+
+test('retains one cause per route, redacts peer reasons and drains repeated shutdown', {timeout:5000}, async t => {
+  const {gateway, url} = await setup(t);
+  const normal = client(url);
+  const aborted = client(url);
+  const stopped = client(url);
+  await Promise.all([normal, aborted, stopped].map(ws => once(ws,'open')));
+  const closed = once(normal,'close');
+  normal.close(1000, 'private peer text');
+  await closed;
+  aborted.terminate();
+  for (let i = 0; i < 100 && gateway.metrics().activeRoutes !== 1; i++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(gateway.metrics().activeRoutes, 1);
+  const first = gateway.close();
+  assert.equal(gateway.close(), first);
+  await first;
+  const m = gateway.metrics();
+  assert.equal(m.transportErrors, 1);
+  assert.deepEqual(m.closes.sort((a,b) => a.code - b.code)
+    .map(({code,reason,observedReason,count}) => [code,reason,observedReason,count]), [
+    [1000,'CLIENT_CLOSED','PEER_REASON',1], [1001,'GATEWAY_SHUTDOWN','GATEWAY_SHUTDOWN',1],
+    [1006,'CLIENT_ABNORMAL_CLOSE','NONE',1]
+  ]);
+  assert.equal(JSON.stringify(m).includes('private peer text'), false);
 });

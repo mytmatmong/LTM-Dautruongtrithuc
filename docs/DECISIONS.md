@@ -49,3 +49,11 @@ Chính sách quy đổi và cộng các trận luật cũ vào BXH tổng chờ 
 | Legacy | Dữ liệu cũ còn trong DB, truy vấn BXH tổng dùng kết quả V1.3 hợp lệ. | Giữ riêng; cung cấp bộ lọc lịch sử; quy đổi theo công thức được duyệt. | Giữ riêng trong lúc chờ công thức, UI ghi nhận phiên bản dữ liệu nếu hiển thị. D03 được áp dụng cho tập V1.3 hiện tại. |
 
 128 TCP là phương án thiết kế cần duyệt. Đề 4 giới hạn người chơi trong một ván ở 100. Nếu môn học cũng áp trần transport 100, dùng phương án A hoặc xin giảng viên xác nhận trước khi tăng số socket. Keepalive hiện tại không phát hiện proxy còn ACK TCP; heartbeat cần ràng buộc hạn phù hợp deadline và chính sách mất kết nối.
+
+## Tiêu chí thời lượng Prompt 24G
+
+Người dùng duyệt mốc tối thiểu 600 giây có tải cho bài 24G ngày 13/12/2026. Kiến trúc là Gateway Windows – C Server Ubuntu Host-Only với 1 Chromium thật và 99 bot WebSocket. Chốt trận cuối rồi dừng. Báo cáo ở lúc bắt đầu, phút 5 và phút 10. Bài soak 30 phút của Prompt 24 giữ nguyên kết quả và phạm vi nghiệm thu. [Báo cáo soak](P24G_SOAK_REPORT.md)
+
+## Chốt phiên bản đồ án ở Prompt 25
+
+Ngày 13/12/2026, người dùng chọn chốt Arena100 V1.3 tại candidate Prompt 24G và chuyển Prompt 25. Người dùng chấp nhận Ready ACK, History, ACK đáp án và hội tụ roster còn FAIL theo ngưỡng đã đặt, với điều kiện báo cáo giữ các kết quả thực đo. Prompt 24H không nằm trong lộ trình đã chốt. O01–O03, O05, legacy và kiểm thử L3 giữ trạng thái hiện tại. [Kết quả 24G](P24G_FINAL_REPORT.md)

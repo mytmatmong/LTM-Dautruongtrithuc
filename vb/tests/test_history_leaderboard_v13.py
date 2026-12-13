@@ -179,19 +179,24 @@ def actual(db, count, repeats):
 
 
 def load(db):
-    with server_at(db) as (server,port), ExitStack() as cleanup:
+    fixture_placements = int(os.environ.get("ARENA_QA_HISTORY_PLACEMENTS", "10000"))
+    assert fixture_placements in (1000, 10000, 100000)
+    match_count = fixture_placements // 100
+    log = os.environ.get("ARENA_QA_HISTORY_SERVER_LOG")
+    with server_at(db, log_path=Path(log) if log else None) as (server,port), ExitStack() as cleanup:
         clients, ids, _ = accounts(port,100,cleanup)
         with sqlite3.connect(db) as conn:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.executemany("INSERT INTO matches(match_id,status,ended_at) VALUES (?,'FINISHED',datetime('now'))",
-                             [(n,) for n in range(1,101)])
+                             [(n,) for n in range(1,match_count + 1)])
             conn.executemany("INSERT INTO match_outcomes VALUES (?,'FIXTURE',1,1,1,13)",
-                             [(n,) for n in range(1,101)])
+                             [(n,) for n in range(1,match_count + 1)])
             conn.executemany("INSERT INTO match_placements VALUES (?,?,'fixture',1,1,1,?,?,1)",
                              [(n,uid, (i//2+1)*1000000,(i//2+1)*1000000)
-                              for n in range(1,101) for i,uid in enumerate(ids)])
+                              for n in range(1,match_count + 1) for i,uid in enumerate(ids)])
             # Non-final and incompatible results must not affect totals.
-            for n,status,rules in ((101,"ACTIVE",13),(102,"ERROR",13),(103,"FINISHED",12)):
+            for n, (status, rules) in enumerate(
+                    (("ACTIVE",13), ("ERROR",13), ("FINISHED",12)), match_count + 1):
                 conn.execute("INSERT INTO matches(match_id,status) VALUES(?,?)",(n,status))
                 conn.execute("INSERT INTO match_outcomes VALUES(?,'FIXTURE',0,0,0,?)",(n,rules))
                 conn.execute("INSERT INTO match_placements VALUES(?,?,'fixture',1,1,1,9999999999,9999999999,1)",
@@ -205,10 +210,10 @@ def load(db):
             board = query(clients[i],"GET_LEADERBOARD",offset=(i//10)*10,limit=10)["rows"]
             board_latency = (time.monotonic()-start)*1000
             assert [p["rank"] for p in board] == [2*(j//2)+1 for j in range((i//10)*10,(i//10)*10+10)]
-            assert max(p["total_points"] for p in board) <= 5000000000
+            assert max(p["total_points"] for p in board) <= match_count * 50000000
             query_gate.wait(12)
             start = time.monotonic()
-            past = query(clients[i],"GET_MATCH_HISTORY",offset=90,limit=10)["rows"]
+            past = query(clients[i],"GET_MATCH_HISTORY",offset=match_count - 10,limit=10)["rows"]
             history_latency = (time.monotonic()-start)*1000
             assert [row["match_id"] for row in past] == list(range(10,0,-1))
             return board_latency,history_latency
@@ -224,25 +229,43 @@ def load(db):
         cpu = (end["cpu_ticks"]-before["cpu_ticks"])/os.sysconf("SC_CLK_TCK")/(time.monotonic()-began)*100
         # Warm the cached page again after rollback, then commit via a second
         # connection. The next TCP request must see the new rank and total.
-        assert query(clients[0],"GET_LEADERBOARD",limit=1)["rows"][0]["total_points"] == 5000000000
+        assert query(clients[0],"GET_LEADERBOARD",limit=1)["rows"][0]["total_points"] == match_count * 50000000
         with sqlite3.connect(db) as writer:
-            writer.execute("UPDATE match_placements SET bring_home=6000000000 WHERE match_id=1 AND user_id=?",
-                           (ids[0],))
+            new_points = match_count * 60000000
+            writer.execute("UPDATE match_placements SET bring_home=? WHERE match_id=1 AND user_id=?",
+                           (new_points, ids[0]))
         top = query(clients[0],"GET_LEADERBOARD",limit=1)["rows"][0]
-        assert (top["user_id"], top["total_points"], top["rank"]) == (ids[0], 6099000000, 1)
+        assert (top["user_id"], top["total_points"], top["rank"]) == (
+            ids[0], new_points + (match_count - 1) * 1000000, 1)
         def stats(values):
             values=sorted(values)
-            return [round(values[j],2) for j in (49,94,99)]
+            return [round(values[j],2) for j in (49,94,98,99)]
         with sqlite3.connect(db) as conn:
+            sql = (
+                "SELECT m.match_id,m.started_at,m.ended_at,m.winner_user_id,o.reason,o.total_rounds,"
+                "(SELECT count(*) FROM match_placements q WHERE q.match_id=p.match_id),"
+                "p.role,p.status,p.score,p.bring_home,p.rank FROM match_placements p"
+                " JOIN match_outcomes o USING(match_id) JOIN matches m USING(match_id)"
+                " WHERE p.user_id=? AND m.status='FINISHED' AND o.rules_version=13"
+                " ORDER BY p.match_id DESC LIMIT ? OFFSET ?"
+            )
             query_plan = [row[3] for row in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT match_id FROM match_placements WHERE user_id=? "
-                "ORDER BY match_id DESC LIMIT ?", (ids[0],10))]
+                "EXPLAIN QUERY PLAN " + sql, (ids[0],10,match_count - 10))]
             assert any("idx_placements_user_match" in row for row in query_plan)
+            sql_ms = []
+            for _ in range(10):
+                for uid in ids:
+                    started = time.monotonic()
+                    rows = conn.execute(sql, (uid, 10, match_count - 10)).fetchall()
+                    sql_ms.append((time.monotonic() - started) * 1000)
+                    assert len(rows) == 10
+            sql_ms.sort()
         wal = Path(str(db)+"-wal")
-        print(json.dumps(dict(fixture_placements=10000,clients=100,board_ms=stats([x[0] for x in measured]),
+        print(json.dumps(dict(fixture_placements=fixture_placements,clients=100,board_ms=stats([x[0] for x in measured]),
                               history_ms=stats([x[1] for x in measured]),cpu_avg_pct=round(cpu,1),
                               resources=end,largest=max(c.largest for c in clients),db_bytes=db.stat().st_size,
-                              wal_bytes=wal.stat().st_size if wal.exists() else 0, history_plan=query_plan)),
+                              wal_bytes=wal.stat().st_size if wal.exists() else 0, history_plan=query_plan,
+                              sqlite_history_ms=[round(sql_ms[i], 3) for i in (499,949,989,999)])),
               flush=True)
     assert inspect(db) == 2
 

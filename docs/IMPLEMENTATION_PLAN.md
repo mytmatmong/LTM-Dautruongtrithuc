@@ -57,3 +57,34 @@ Prompt 17 triển khai Node.js/TypeScript Gateway. Hạng mục 16/16E được 
 ## Prompt 18 — Nền tảng frontend
 
 Prompt 18 cung cấp nền tảng React, router, store và WebSocket client. Prompt 19–25 tiếp tục phần thiết kế và tương tác game. [Kiến trúc frontend](FRONTEND_ARCHITECTURE.md) · [Nghiệm thu 18](P18_FRONTEND_SETUP_REPORT.md).
+
+
+## Prompt 18B — Ngân hàng câu hỏi
+
+Prompt 18B bổ sung nội dung chính thức phía server trước các màn hình game. Nạp câu vào SQLite hiện có, giữ chính sách chọn và deadlines V1.3. [Triển khai ngân hàng](QUESTION_BANK.md).
+
+## Prompt 19 — Design System và giao diện Web Game 2D
+
+Sáu màn hình dùng chung token, layout và component. Production đọc store và socket của Prompt 18. Preview dev độc lập trình bày các trạng thái trận và roster tới 100. [Thiết kế](SCREEN_DESIGN.md) · [Báo cáo Prompt 19](P19_UI_DESIGN_REPORT.md)
+
+Phạm vi bàn giao cho Prompt 20–23 gồm hoàn thiện xử lý tài khoản và lỗi luồng, chi tiết lịch sử, điều phối phòng chờ, bao phủ toàn bộ vòng đời và reconnect bằng browser, đối chiếu kết quả chung cuộc và tải trình duyệt đầu cuối. Các kiểm thử giao diện bám theo hợp đồng hiện hành và quyết định đã phê duyệt trong DECISIONS.
+
+## Prompt 20 — Authentication, Home và BXH
+
+Prompt 20 bàn giao đăng ký/đăng nhập/đăng xuất, route guard, Home và BXH phân trang. Phòng chờ đầy đủ thuộc Prompt 21, gameplay thuộc Prompt 22, khôi phục giữa trận thuộc Prompt 23. [Luồng tài khoản và BXH](FRONTEND_AUTH_LEADERBOARD.md)
+
+## Prompt 21 — Tích hợp phòng chờ
+
+Mốc đã nghiệm thu từ thao tác tham gia ở Home đến màn câu hỏi chọn MAIN trên GamePage. Prompt 22 tiếp nối bằng thao tác trả lời, vai MAIN/SUB, bỏ qua, chuyển vai, kết thúc trận và kết quả. Prompt 23 tiếp nối bằng reconnect giữa trận và kiểm chứng phục hồi snapshot. O01–O03, O05 và các đợt 18C/18D tiếp tục theo quyết định hiện hành. [Báo cáo bàn giao](P21_LOBBY_INTEGRATION_REPORT.md)
+
+## Prompt 22 — Gameplay Web
+
+Phạm vi gồm chọn MAIN, các lượt, skip, chuyển MAIN, người bị loại và kết quả tối thiểu. Prompt 23 tiếp nhận khôi phục giữa trận và lịch sử chi tiết. Prompt 24 tiếp nhận nghiệm thu 100 trình duyệt và soak Web. [Luồng gameplay](FRONTEND_GAMEPLAY.md) · [Bằng chứng Prompt 22](P22_GAMEPLAY_INTEGRATION_REPORT.md)
+
+## Prompt 23 — Kết quả, lịch sử và khôi phục
+
+Web tích hợp kết quả sau commit, phân trang lịch sử và chi tiết, cùng phục hồi snapshot trên route mới cho cùng tài khoản. Prompt 24 tiếp nhận nghiệm thu 100 Chromium và soak Web. [Nghiệm thu Prompt 23](P23_RESULTS_HISTORY_RECONNECT_REPORT.md)
+
+## Prompt 24 — Bàn giao hệ thống
+
+Chốt triển khai Windows–Ubuntu, runtime SQLite và ngân hàng riêng. Nghiệm thu chức năng, tải, độ bền và kịch bản bảo vệ. Dùng [runbook](OPERATION_RUNBOOK.md) khi vận hành và [ma trận](FINAL_SYSTEM_TEST_REPORT.md) để kiểm tra trạng thái từng mã. Các quyết định Oxx vẫn theo [DECISIONS](DECISIONS.md).

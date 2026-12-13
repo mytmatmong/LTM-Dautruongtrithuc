@@ -93,3 +93,44 @@ Gateway PASS trong phạm vi tích hợp, mỗi WebSocket có TCP riêng. Đã q
 ## Prompt 18 — Nền tảng frontend
 
 Nền tảng React ở frontend/, đã chạy Chromium qua Gateway Windows và C Server Ubuntu. Có router, runtime wire validation, Zustand, trang debug dev-only và các lệnh kiểm tra. [Báo cáo Prompt 18](P18_FRONTEND_SETUP_REPORT.md).
+
+## Prompt 17B — Transport Gateway
+
+Gateway ghi nguyên nhân đóng theo pha và mã WS. Fixture đóng WS có bắt tay và đợi TCP drain trước khi C Server dừng. Ubuntu qua 8 unit và 12 integration sau một lần chạy lại ca 10 người do timeout countdown. Các ca đạt có 0 lỗi transport ngoài dự kiến. Đã kiểm toán 29 shutdown về idle. [Báo cáo và mã thoát](P17B_GATEWAY_TRANSPORT_REPORT.md)
+
+
+## Prompt 18B — Ngân hàng câu hỏi
+
+Đã tạo ngân hàng riêng 1.000 câu, validator và importer. Bản bàn giao qua QB01–QB25 và đủ sáu nấc WebSocket, gồm trận 100 người, chuyển MAIN và reconnect. C Server dùng schema/protocol hiện có. [Kết quả Prompt 18B](P18B_QUESTION_BANK_REPORT.md).
+
+## Prompt 19 — Design System và giao diện
+
+Hoàn thành sáu màn hình, component chung và preview riêng. Chromium qua 10/10 ca, gồm hồi quy qua Gateway Windows và C Server Ubuntu. Kiểm tra 36 tổ hợp màn hình/viewport và chụp 11 ảnh. Roster 100 vị trí và các trạng thái gameplay được kiểm tra bằng preview. Bằng chứng tải trận thật 100 người vẫn ở Prompt 18B. [Báo cáo và ma trận UI01–UI27](P19_UI_DESIGN_REPORT.md) · [Ảnh chụp](SCREEN_DESIGN.md)
+
+## Prompt 20 — Authentication, Home và BXH
+
+Prompt 20 hoàn thiện xác thực, phiên, Home và BXH trên C Server. Lượt kiểm thử có SQLite QA rỗng, một người, 23 người, đồng hạng qua ranh giới trang và restart C Server. [Nghiệm thu Prompt 20](P20_AUTH_HOME_LEADERBOARD_REPORT.md)
+
+## Prompt 21 — Lobby, Ready, chat và START
+
+Hoàn thiện tham gia, đồng bộ roster, rời phòng, Ready, chat, countdown và bàn giao sang GamePage. Tải 2–100 qua Gateway, kết nối thứ 101 và ca hai Chromium với 98 bot đã chạy trên C Server thật. Nghiệm thu trình duyệt dùng Ubuntu QA container khi VM mất SSH. Prompt 22 tiếp nhận câu hỏi chọn MAIN đầu tiên. Prompt 23 tiếp nhận khôi phục giữa trận. [Nghiệm thu Prompt 21](P21_LOBBY_INTEGRATION_REPORT.md)
+
+## Prompt 22 — Gameplay Web
+
+GamePage nhận câu, vai, điểm và kết quả qua cùng store và WebSocket. C kiểm tra deadline, ACK, tính điểm, chuyển MAIN và commit SQLite. Đã chạy các trận WebSocket với ngân hàng chính thức trên VM Ubuntu, gồm trận đủ 100 người. [Kết quả, giới hạn và bằng chứng](P22_GAMEPLAY_INTEGRATION_REPORT.md)
+
+## Prompt 23 — Kết quả, lịch sử và reconnect
+
+Web đọc kết quả sau commit và dữ liệu lịch sử theo phiên. Reconnect khôi phục vai, điểm, roster, quyền và phần deadline còn lại dựa trên C Server. Đã đạt 68 mã, tải 2–100 và ca hai Chromium với 98 bot. O05 vẫn mở khi route im lặng giữ slot. [Báo cáo Prompt 23](P23_RESULTS_HISTORY_RECONNECT_REPORT.md)
+
+## Prompt 24 — Nghiệm thu và vận hành
+
+Đã dựng môi trường Windows–Ubuntu nội bộ và nạp 1.000 câu hỏi. Soak 30 phút đạt trên Gateway Ubuntu QA với 100 người và 39 trận. Kiểm thử Gateway Windows ở trần 100 còn ghi `UPSTREAM_CLOSED`. Windows hoàn thành trận với 25 Chromium. [Báo cáo cuối](P24_FINAL_ACCEPTANCE_REPORT.md) · [Ma trận](FINAL_SYSTEM_TEST_REPORT.md) · [Hướng dẫn chạy](FINAL_DEPLOYMENT_GUIDE.md)
+
+## Prompt 24G — Khắc phục giao vận và tái nghiệm thu
+
+Đã xác minh dispatcher C hết hạn gửi ở Host-Only khi FIFO còn dưới giới hạn. Bản QA chuyển gửi TCP Ubuntu sang nonblocking và gộp các snapshot JOIN chưa gửi. Đã đạt ba lượt burst, ba lượt theo nhóm 12, ba trận liên tiếp 100 người, soak 652,34 giây, 12 ca tích hợp Gateway và 47 Playwright. Đã dọn listener QA và xác nhận 32 DB toàn vẹn. Bốn ngưỡng hiệu năng vẫn FAIL. O05, L3, TSan và xác minh leak khi shutdown đầy đủ còn mở. Bản đang vận hành trên Ubuntu tiếp tục phục vụ ở cổng 8080. [Báo cáo 24G](P24G_FINAL_REPORT.md)
+
+## Prompt 25 — Đóng gói và smoke
+
+Đã chuẩn hóa README, tạo hai ZIP và manifest, build từ bản giải nén mới và chạy một trận Chromium hai người trên DB QA. Sau restart vẫn đọc được điểm và lịch sử. Đã diễn tập script deploy và xác minh backup online của DB vận hành. Chuyển release chính thức còn BLOCKED vì một kết nối Chrome qua Gateway. [Báo cáo bàn giao](P25_FINAL_SUBMISSION_REPORT.md)

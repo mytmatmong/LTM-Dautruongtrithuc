@@ -5,7 +5,7 @@ const integer = z.number().int()
 const id = integer.positive()
 const count = integer.nonnegative()
 const user = z.object({ user_id: id, username: z.string() })
-const options = z.partialRecord(z.enum(['A', 'B', 'C', 'D']), z.string())
+const options = z.record(z.enum(['A', 'B', 'C', 'D']), z.string())
 const question = z.object({ question_id: id, content: z.string(), options })
 const selection = z.object({ type: z.literal('SELECTION_QUESTION'), match_id: id,
   payload: question.extend({ selection_attempt: id, timeout_seconds: count }) })
@@ -25,7 +25,7 @@ const result = z.object({ type: z.literal('ROUND_RESULT'), round_id: id,
 const scored = z.object({ user_id: id, score: integer })
 const match = z.object({ match_id: id })
 const scopedRound = match.extend({ round_id: id })
-const lobbyPlayer = user.extend({ ready: z.boolean(), is_host: z.boolean(), player_number: id })
+const lobbyPlayer = user.extend({ ready: z.boolean(), is_host: z.boolean(), player_number: id.max(100) })
 const finalScore = user.extend({ player_number: id, score: integer, bring_home: integer, rank: id,
   role: integer, status: integer })
 const decisionError = z.object({ code: z.string(), message: z.string().optional() })
@@ -39,7 +39,7 @@ const replyTypes = ['REGISTER_RESULT', 'LOGIN_RESULT', 'LOGOUT_RESULT', 'JOIN_LO
 const errorReply = z.object({ type: z.enum(replyTypes), status: z.literal('error'),
   error: decisionError.optional(), error_code: z.string().optional() })
   .refine(data => data.error !== undefined || data.error_code !== undefined)
-const ack = z.object({ type: z.enum(['LOGOUT_RESULT', 'JOIN_LOBBY_RESULT', 'LEAVE_LOBBY_RESULT',
+const ack = z.object({ type: z.enum(['LOGOUT_RESULT', 'LEAVE_LOBBY_RESULT',
   'GET_LOBBY_RESULT', 'SET_READY_RESULT', 'CHAT_RESULT', 'RECONNECT_RESULT', 'GET_MATCH_STATE_RESULT']),
   ...fieldsOk })
 const page = <R extends z.ZodType>(row: R) => z.object({ rows: z.array(row), count,
@@ -49,23 +49,32 @@ const summary = match.extend({ started_at: z.string().nullable(), ended_at: z.st
 const placement = z.object({ role: integer, status: integer, score: integer, bring_home: integer,
   rank: id.nullable() })
 const historyRow = summary.extend(placement.shape)
-const detailRow = z.union([summary.extend({ cycle_rounds: count, main_generation: count }),
-  placement.extend({ user_id: id, display_name: z.string(), player_number: id }),
-  z.object({ round_id: id, main_user_id: id, outcome: z.string().nullable(),
+const detailSummary = summary.extend({ cycle_rounds: count, main_generation: count })
+const detailPlayer = placement.extend({ user_id: id, display_name: z.string(), player_number: id })
+const detailRound = z.object({ round_id: id, main_user_id: id, outcome: z.string().nullable(),
     main_generation: count.nullable(), next_main_id: integer.nullable(), old_score: integer.nullable(),
     new_score: integer.nullable(), score_delta: integer.nullable(), timed_out: integer.nullable(),
-    skip_remaining: integer.nullable(), player_status: integer.nullable(), my_answer_correct: integer.nullable() })])
+    skip_remaining: integer.nullable(), player_status: integer.nullable(), my_answer_correct: integer.nullable() })
+const detailRow = z.union([detailSummary, detailPlayer, detailRound])
+export type HistoryRow = z.infer<typeof historyRow>
+export type DetailSummary = z.infer<typeof detailSummary>
+export type DetailPlayer = z.infer<typeof detailPlayer>
+export type DetailRound = z.infer<typeof detailRound>
 
 export const messageSchema = z.union([
   errorReply, ack, ok('REGISTER_RESULT', user),
   ok('LOGIN_RESULT', user).extend({ session_id: z.string().regex(/^sess_[0-9a-f]{32}$/) }),
+  ok('JOIN_LOBBY_RESULT', match.extend({ player_count: id.max(100) })),
   ok('START_GAME_RESULT', z.object({ phase: z.literal('COUNTDOWN') })),
   ok('SELECTION_ANSWER_RESULT', match.extend({ question_id: id, selection_attempt: id, reception_sequence: id })),
   ok('ANSWER_ACK', z.object({ round_id: id, accepted: z.literal(true), reception_sequence: id })),
-  ok('SKIP_RESULT', z.object({ accepted: z.literal(true), skip_remaining: count })),
+  ok('SKIP_RESULT', z.object({ round_id: id, accepted: z.literal(true), skip_remaining: count })),
   match.extend({ type: z.literal('LOBBY_UPDATED'), player_count: count,
-    phase: z.enum(['WAITING', 'COUNTDOWN', 'IN_GAME']), host_user_id: count, players: z.array(lobbyPlayer) }),
-  match.extend({ type: z.enum(['COUNTDOWN_STARTED', 'COUNTDOWN_TICK']), countdown_id: id, remaining_seconds: count }),
+    phase: z.enum(['WAITING', 'COUNTDOWN', 'IN_GAME']), host_user_id: count, players: z.array(lobbyPlayer).max(100) })
+    .refine(value => value.players.length === value.player_count &&
+      new Set(value.players.map(player => player.user_id)).size === value.player_count &&
+      new Set(value.players.map(player => player.player_number)).size === value.player_count),
+  match.extend({ type: z.enum(['COUNTDOWN_STARTED', 'COUNTDOWN_TICK']), countdown_id: id, remaining_seconds: count.max(10) }),
   match.extend({ type: z.literal('GAME_STARTED'), player_count: count, initial_score: integer }),
   selection, round, result,
   match.extend({ type: z.enum(['SELECTION_RETRY', 'SELECTION_STOPPED']),
