@@ -45,8 +45,6 @@ export default function ConnectionDebug() {
       </div>
     </form>
     <div className="actions">
-      <button disabled={!state.auth} onClick={() => send({ type: 'JOIN_LOBBY' })}>Vào phòng</button>
-      <button disabled={!state.auth} onClick={() => send({ type: 'GET_LOBBY' })}>Đọc phòng</button>
       <button disabled={!state.auth} onClick={() => send({ type: 'GET_LEADERBOARD', limit: 20 })}>Đọc BXH</button>
       <button disabled={!state.auth} onClick={() => send({ type: 'LOGOUT' })}>Đăng xuất</button>
     </div>

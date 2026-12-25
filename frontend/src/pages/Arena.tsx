@@ -1,66 +1,36 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeft, Check, Crown, Flag, LogOut, MessageSquare, Play, Radio, Shield, Swords, Trophy, Users, WifiOff } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { ArrowLeft, Crown, Flag, LogOut, Play, Radio, Shield, Swords, Trophy, Users, WifiOff } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { GameLayout } from '../components/layout'
 import { AnswerOption, choices, CountdownTimer, MainIdentity, ScoreDisplay, SeatGrid, useClockRemaining, type Choice, type Clock, type Seat } from '../components/game'
-import { Badge, Button, Card, EmptyState, ErrorState, Input, Modal, Toast } from '../components/ui'
+import { Badge, Button, Card, EmptyState, ErrorState, Modal, Toast } from '../components/ui'
 import { arenaSocket } from '../services/websocket/instance'
-import { chatErrorText, lobbyErrorText, validateChat, type LobbyAction } from '../features/lobby'
+import { lobbyErrorText, type LobbyAction } from '../features/lobby'
 import { finishReasonText, gameplayErrorText, gameplayFaultText, type GameplayRequest } from '../features/gameplay'
-import { canChat, useArena } from '../stores/arena'
+import { useArena } from '../stores/arena'
 import type { EventOf } from '../types/protocol'
 
-type Line = { username: string; message: string }
-function Chat({ lines, send, pending, error }: {
-  lines: Line[]; send?: (message: string) => boolean; pending?: boolean; error?: string
-}) {
-  const [validation, setValidation] = useState<string>()
-  const hint = useId()
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!send || pending) return
-    const message = String(new FormData(event.currentTarget).get('message') ?? '')
-    const problem = validateChat(message)
-    setValidation(problem)
-    if (!problem && send(message)) event.currentTarget.reset()
-  }
-  return <Card className="chat"><h2><MessageSquare size={18} /> Trò chuyện</h2>
-    <div className="chat-lines" role="log" aria-label="Tin nhắn" tabIndex={0}>{lines.length
-      ? lines.map((line, index) => <p key={index}><strong>{line.username}</strong> {line.message}</p>)
-      : <p>Chưa có tin nhắn.</p>}</div>
-    <form className="chat-form" onSubmit={submit}>
-      <Input aria-label="Tin nhắn" placeholder="Nhập tin nhắn" disabled={!send} name="message"
-        aria-describedby={hint} onChange={() => setValidation(undefined)} />
-      <Button type="submit" disabled={!send} busy={pending}>Gửi</Button>
-    </form>
-    <p id={hint} className="chat-hint">{send ? 'Tối đa 512 byte sau escape JSON · 1 tin mỗi 750 ms' :
-      'Trò chuyện đang khóa.'}</p>
-    {(validation || error) && <ErrorState text={validation ?? error ?? ''} />}
-  </Card>
-}
-
-type LobbyActions = { join?: () => void; ready?: () => void; start?: () => void; leave?: () => void; refresh?: () => void }
-export function LobbyView({ seats, phase = 'WAITING', countdown, clock, connected, actions, lines = [], send, error,
-  notice, pending, chatPending, chatError }:
+type LobbyActions = { start?: () => void; leave?: () => void }
+export function LobbyView({ seats, phase = 'WAITING', countdown, clock, connected, actions, error,
+  notice, pending }:
   { seats: Seat[]; phase?: 'WAITING' | 'COUNTDOWN' | 'IN_GAME'; countdown?: number; clock?: Clock;
-    connected: boolean; actions: LobbyActions; lines?: Line[]; send?: (message: string) => boolean; error?: string;
-    notice?: string; pending?: LobbyAction; chatPending?: boolean; chatError?: string }) {
+    connected: boolean; actions: LobbyActions; error?: string;
+    notice?: string; pending?: LobbyAction }) {
   const mine = seats.find(seat => seat.me)
-  const readyCount = seats.filter(seat => seat.ready).length
   const waiting = phase === 'WAITING'
   const editable = connected && waiting && !pending
-  const startable = editable && seats.length >= 2 && readyCount === seats.length
+  const startable = editable && seats.length >= 2
   return <div className="screen-stack">
     <div className="screen-heading"><div className="eyebrow"><Users size={18} /> ĐẤU TRƯỜNG TRỰC TUYẾN</div>
-      <h1>Phòng chờ</h1><p>Sẵn sàng để chủ phòng bắt đầu trận đấu.</p></div>
+      <h1>Phòng chờ</h1><p>Chờ đủ tối thiểu 2 người để chủ phòng bắt đầu trận đấu.</p></div>
     {error && <ErrorState text={error} />}
     {notice && <Toast>{notice}</Toast>}
     <div className="lobby-columns">
       <Card className="roster-card">
-        <div className="between roster-heading"><div><h2>Người chơi</h2><p>{readyCount} sẵn sàng</p></div><Badge tone="cyan">{seats.length} / 100</Badge></div>
+        <div className="between roster-heading"><div><h2>Người chơi</h2><p>Xếp theo thứ tự vào phòng</p></div><Badge tone="cyan">{seats.length} / 100</Badge></div>
         <SeatGrid label="100 vị trí phòng chờ" seats={seats} />
-        <div className="seat-legend"><span><Crown size={15} /> Chủ phòng</span><span className="text-success"><Check size={15} /> Sẵn sàng</span>
-          <span><span className="legend-dot" /> Chưa sẵn sàng</span><span className="text-cyan">Viền xanh · Bạn</span></div>
+        <div className="seat-legend"><span><Crown size={15} /> Chủ phòng</span>
+          <span><span className="legend-dot" /> Đang chờ</span><span className="text-cyan">Viền xanh · Bạn</span></div>
       </Card>
       <aside className="side-stack">
         <Card className="room-actions">
@@ -69,15 +39,11 @@ export function LobbyView({ seats, phase = 'WAITING', countdown, clock, connecte
             {countdown === 0 && <p role="status">Đang chờ máy chủ mở trận.</p>}</> :
             <Badge tone={waiting ? 'cyan' : 'gold'}>{waiting ? 'Đang chờ' : 'Đang thi đấu'}</Badge>}
           {mine ? <><div className="between"><span>Vị trí hàng chờ của bạn</span><Badge tone="cyan">Số {String(mine.number).padStart(2, '0')}</Badge></div>
-            <p>{mine.host ? 'Bạn là chủ phòng.' : mine.ready ? 'Bạn đã sẵn sàng.' : 'Xác nhận khi bạn sẵn sàng.'}</p>
+            <p>{mine.host ? 'Bạn là chủ phòng.' : 'Đang chờ chủ phòng bắt đầu trận đấu.'}</p>
             {mine.host && <Button tone="primary" busy={pending === 'START_GAME'} disabled={!startable} onClick={actions.start}><Play size={17} /> Bắt đầu trận đấu</Button>}
-            <Button busy={pending === 'SET_READY'} disabled={!editable} onClick={actions.ready}><Check size={17} /> {mine.ready ? 'Hủy sẵn sàng' : 'Sẵn sàng'}</Button>
             <Button busy={pending === 'LEAVE_LOBBY'} disabled={!editable} onClick={actions.leave}><LogOut size={17} /> Rời phòng</Button>
-            {actions.refresh && <Button busy={pending === 'GET_LOBBY'} disabled={!connected || !!pending || phase === 'IN_GAME'}
-              onClick={actions.refresh}>Cập nhật danh sách</Button>}
-          </> : <Button tone="primary" busy={pending === 'JOIN_LOBBY'} onClick={actions.join} disabled={!editable}><Swords size={17} /> Tham gia phòng</Button>}
+          </> : !error && <p role="status">Đang tham gia phòng chờ…</p>}
         </Card>
-        {(mine || lines.length > 0) && <Chat lines={lines} send={send} pending={chatPending} error={chatError} />}
       </aside>
     </div>
   </div>
@@ -89,31 +55,30 @@ export function LobbyPage() {
   const countdown = useArena(s => s.countdown?.remaining)
   const connected = useArena(s => s.connection === 'CONNECTED')
   const resume = useArena(s => s.resumeMatchId)
-  const chatAllowed = useArena(canChat)
-  const chat = useArena(s => s.chat)
   const pending = useArena(s => s.lobbyPending?.action)
   const error = useArena(s => s.lobbyError)
-  const chatError = useArena(s => s.chatError)
-  const chatPending = useArena(s => s.chatPending)
   const notice = useArena(s => s.lobbyNotice)
+  const autoJoined = useRef(false)
   const navigate = useNavigate()
   useEffect(() => useArena.subscribe((state, previous) => {
     if (state.received !== previous.received && state.lastEvent === 'LEAVE_LOBBY_RESULT' && !state.requestError)
       navigate('/')
   }), [navigate])
   const mine = roster?.players.find(row => row.user_id === user)
+  useEffect(() => {
+    if (!user || !connected || mine || pending || error || autoJoined.current) return
+    autoJoined.current = true
+    arenaSocket.send({ type: 'JOIN_LOBBY' })
+  }, [user, connected, mine, pending, error])
   const seats = roster?.players.map(row => ({ number: row.player_number, name: row.username,
-    host: row.is_host, me: row.user_id === user, ready: row.ready })) ?? []
+    host: row.is_host, me: row.user_id === user })) ?? []
   return <>
     {resume && <div className="reconnect-strip"><WifiOff size={19} /><span>Có trận chờ xác minh quyền thi đấu.</span>
       <Link className="btn neutral" to="/reconnect">Khôi phục trận</Link></div>}
-    <LobbyView seats={seats} phase={roster?.phase} countdown={countdown} connected={connected} lines={chat.filter(line => line.scope === 'LOBBY')}
+    <LobbyView seats={seats} phase={roster?.phase} countdown={countdown} connected={connected}
       pending={pending} notice={notice} error={error ? lobbyErrorText(error) : undefined}
-      chatPending={chatPending} chatError={chatError ? chatErrorText(chatError) : undefined}
-      send={chatAllowed && mine ? message => arenaSocket.send({ type: 'CHAT_SEND', message }) : undefined}
-      actions={{ join: () => arenaSocket.send({ type: 'JOIN_LOBBY' }), start: () => arenaSocket.send({ type: 'START_GAME' }),
-        ready: () => arenaSocket.send({ type: 'SET_READY', ready: !mine?.ready }),
-        leave: () => arenaSocket.send({ type: 'LEAVE_LOBBY' }), refresh: () => arenaSocket.send({ type: 'GET_LOBBY' }) }} />
+      actions={{ start: () => arenaSocket.send({ type: 'START_GAME' }),
+        leave: () => arenaSocket.send({ type: 'LEAVE_LOBBY' }) }} />
   </>
 }
 
@@ -123,12 +88,12 @@ export type GameModel = {
   main?: Seat; seats: Seat[]; skip?: number; clock?: Clock; seconds?: number; question?: Question;
   correct?: string; selected?: Choice; picked?: Choice; locked?: boolean; connected?: boolean;
   ownScore?: number; outcome?: string; end?: string; result?: boolean; pending?: boolean;
-  completed?: number; initialCount?: number; fault?: string
+  completed?: number; initialCount?: number; fault?: string; spectator?: boolean
 }
 
-export function GameView({ model, onAnswer, onSkip, reconnect, home = '/', details, chat }:
+export function GameView({ model, onAnswer, onSkip, reconnect, home = '/', details }:
   { model: GameModel; onAnswer?: (choice: Choice) => void; onSkip?: () => void; reconnect?: () => void; home?: string;
-    details?: ReactNode; chat?: ReactNode }) {
+    details?: ReactNode }) {
   const [resultDismissed, dismiss] = useState(false)
   const remaining = useClockRemaining(model.clock)
   const expired = !!onAnswer && remaining === 0
@@ -139,7 +104,8 @@ export function GameView({ model, onAnswer, onSkip, reconnect, home = '/', detai
       <h1>Cuộc thi</h1><p>{model.round ? 'Lượt ' + model.round : 'Chuẩn bị thi đấu'}{model.cycle ? ' · Lượt chu kỳ ' + model.cycle : ''}</p>
       {model.completed !== undefined && <p>Đã chốt {model.completed} lượt</p>}
     </div></div>
-    <div className="hud-metrics"><Badge tone={model.role === 'MAIN' ? 'gold' : 'cyan'}>{model.role ?? 'Chọn vai'}</Badge>
+    <div className="hud-metrics"><Badge tone={model.spectator ? 'danger' : model.role === 'MAIN' ? 'gold' : 'cyan'}>
+      {model.spectator ? 'Đã bị loại · Theo dõi' : model.role ?? 'Chọn vai'}</Badge>
       <Badge><Users size={15} /> {model.active === undefined ? '—' : model.active +
         (model.initialCount === undefined ? ' còn thi' : ' / ' + model.initialCount + ' còn thi')}</Badge>
       {mySeat && <Badge>Số của bạn {String(mySeat.number).padStart(2, '0')}</Badge>}
@@ -155,7 +121,6 @@ export function GameView({ model, onAnswer, onSkip, reconnect, home = '/', detai
       <SeatGrid label="100 vị trí đấu trường" compact seats={model.seats} />
       <div className="seat-legend"><span><Crown size={14} /> MAIN</span><span className="text-cyan">Viền xanh · Bạn</span><span><span className="legend-dot" /> Đã tham gia</span></div>
     </Card>
-    {chat}
   </div>
 
   return <GameLayout hud={hud} players={players}>
@@ -175,6 +140,7 @@ export function GameView({ model, onAnswer, onSkip, reconnect, home = '/', detai
         })}
       </div></> : <div className="phase-state"><span className="tile-icon"><Flag size={25} /></span><h2>{model.title}</h2></div>}
       {model.message && <Toast>{model.message}</Toast>}
+      {model.spectator && <div className="actions"><Link className="btn neutral" to={home}>Về trang chủ</Link></div>}
       {model.fault && <ErrorState text={model.fault} />}
       {expired && !model.message && <Toast>Đã hết thời gian trả lời. Đang chờ máy chủ.</Toast>}
       {model.role === 'MAIN' && !!model.skip && onSkip && !expired && <Button onClick={onSkip}
@@ -198,16 +164,6 @@ const outcomeDescriptions: Record<string, string> = {
   MAIN_CORRECT: 'MAIN trả lời đúng.', MAIN_WRONG: 'MAIN trả lời sai.', MAIN_SKIPPED: 'MAIN đã sử dụng quyền bỏ qua.',
 }
 type ActiveGame = NonNullable<ReturnType<typeof useArena.getState>['game']>
-
-function MatchChat({ scope }: { scope: 'ROUND_RESULT' | 'POSTGAME' }) {
-  const allowed = useArena(canChat)
-  const lines = useArena(s => s.chat)
-  const pending = useArena(s => s.chatPending)
-  const code = useArena(s => s.chatError)
-  return <Chat lines={lines.filter(line => line.scope === scope)} pending={pending}
-    error={code ? chatErrorText(code) : undefined}
-    send={allowed ? message => arenaSocket.send({ type: 'CHAT_SEND', message }) : undefined} />
-}
 
 function RoundDetails({ result, mine, role, eliminated = [] }: {
   result: EventOf<'ROUND_RESULT'>['payload']
@@ -272,7 +228,7 @@ function LiveRound({ game }: { game: ActiveGame }) {
   const retry = game.attempt > 0 && game.phase === 'SELECTING_MAIN' && !question
   const title = game.fault ? 'Trận đấu tạm dừng' : retry ? 'Chưa có người chọn đúng MAIN' :
     phaseTitles[game.phase] ?? 'Trận đấu'
-  const message = game.elimination !== undefined ? 'Bạn đã bị loại. Điểm mang về ' + game.elimination + '.' :
+  const message = game.elimination !== undefined ? 'Bạn đã bị loại (điểm mang về: ' + game.elimination + '). Bạn vẫn ở lại phòng để theo dõi cuộc thi và không thể chọn đáp án.' :
     rejected ? gameplayErrorText(action.code) : acknowledged && !result
       ? (action?.request.type === 'SKIP_REQUEST' || game.snapshot?.you.skipped
         ? 'Máy chủ đã xác nhận bỏ qua. Đang chờ công bố.' : 'Đã gửi đáp án. Đang chờ công bố.') : undefined
@@ -280,10 +236,9 @@ function LiveRound({ game }: { game: ActiveGame }) {
   return <>
     {game.recovered && <Toast>Đã khôi phục trận đấu từ máy chủ.</Toast>}
     <GameView onAnswer={selectable ? send : undefined} onSkip={canSkip ? () => send() : undefined}
-    chat={<MatchChat scope="ROUND_RESULT" />}
     details={result && <RoundDetails result={result} mine={mine} role={game.role} eliminated={game.eliminatedThisRound} />}
     model={{ round: game.round || undefined, completed: game.completed, cycle: game.cycle, active: game.activeCount,
-      initialCount: game.initialCount, role: game.role, title, message, main: seats.find(seat => seat.main),
+      initialCount: game.initialCount, role: game.role, spectator: game.elimination !== undefined, title, message, main: seats.find(seat => seat.main),
       seats, skip: game.skipRemaining, clock: game.clock, question: question?.payload ?? (result && game.roundQuestion?.payload),
       correct: result?.correct_choice, selected: rejected ? undefined : choice, picked: result && acknowledged ? choice : undefined,
       locked, pending, connected, ownScore: seats.find(seat => seat.me)?.score, fault: game.fault && gameplayFaultText(game.fault),
@@ -328,6 +283,5 @@ export function ResultsPage() {
         </tr>)}</tbody>
       </table></div>
     </Card>}
-    <MatchChat scope="POSTGAME" />
   </div>
 }

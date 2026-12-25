@@ -57,14 +57,12 @@ typedef struct {
   char username[USERNAME_MAX_LEN + 1];
   char session_token[SESSION_TOKEN_LEN + 1];
   int socket_fd; /* Server routing ID, not an OS descriptor. */
-  bool ready;
   int player_number;
   PlayerRole role;
   PlayerStatus status;
   int32_t score_units; /* Whole points */
   int skip_count;      /* Remaining skip rights: 0 or 1. */
   int eliminated_round;
-  uint64_t chat_last_ns;
   time_t joined_at;
 } MatchPlayer;
 
@@ -145,7 +143,6 @@ typedef enum {
   START_GAME_ERR_NOT_IN_LOBBY,       /* Người gửi không ở trong phòng chờ */
   START_GAME_ERR_NOT_ENOUGH_PLAYERS, /* Chưa đủ người chơi tối thiểu (ít nhất 2)
                                       */
-  START_GAME_ERR_NOT_READY,
   START_GAME_ERR_HOST_PENDING,
   START_GAME_ERR_INVALID_STATE       /* Phòng không ở trạng thái LOBBY */
 } StartGameResult;
@@ -172,8 +169,6 @@ typedef enum {
 const char *match_lobby_phase(const MatchContext *ctx);
 const MatchPlayer *match_lobby_member(const MatchContext *ctx, int64_t user_id,
                                      int route, const char *token);
-LobbyChangeResult match_set_ready(MatchContext *ctx, int64_t user_id,
-                                 bool ready, bool *changed);
 LobbyChangeResult match_leave_lobby(MatchContext *ctx, int64_t user_id);
 StartGameResult match_begin_countdown(MatchContext *ctx, int64_t user_id,
                                       uint64_t now_ms);

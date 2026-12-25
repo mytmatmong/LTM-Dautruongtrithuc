@@ -987,45 +987,32 @@ static void test_lobby_countdown_v13(void) {
     match_init(&ctx, 99);
     assert(match_begin_countdown(&ctx, 1, 0) == START_GAME_ERR_NOT_IN_LOBBY);
     bool seen[MAX_MATCH_PLAYERS + 1] = {false};
-    bool changed = false;
     for (int i = 1; i <= count; ++i) {
       assert(match_join_lobby(&ctx, i, "player", "token", i) == JOIN_LOBBY_OK);
       int number = ctx.players[i - 1].player_number;
       assert(number >= 1 && number <= 100 && !seen[number]);
       seen[number] = true;
-      assert(!ctx.players[i - 1].ready);
       if (i == 1)
         assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_ENOUGH_PLAYERS);
     }
     if (count == 100)
       assert(match_join_lobby(&ctx, 101, "extra", "token", 101) == JOIN_LOBBY_ERR_LOBBY_FULL);
     assert(match_begin_countdown(&ctx, 2, 100) == START_GAME_ERR_UNAUTHORIZED);
-    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_READY);
-    assert(match_set_ready(&ctx, 101, true, &changed) == LOBBY_CHANGE_NOT_MEMBER);
-    for (int i = 1; i <= count; ++i)
-      assert(match_set_ready(&ctx, i, true, &changed) == LOBBY_CHANGE_OK && changed);
-    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK && !changed);
-    assert(match_set_ready(&ctx, 1, false, &changed) == LOBBY_CHANGE_OK && changed);
-    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_READY);
-    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK);
     /* Khi host [0] (user 1) thoát, user 2 dồn lên [0] làm chủ phòng và có player_number = 1 */
     assert(match_leave_lobby(&ctx, 1) == LOBBY_CHANGE_OK);
     assert(ctx.host_user_id == 2);
     assert(ctx.players[0].user_id == 2 && ctx.players[0].player_number == 1);
     assert(match_join_lobby(&ctx, 1, "player1", "token1", 1) == JOIN_LOBBY_OK);
     assert(ctx.players[ctx.player_count - 1].user_id == 1 && ctx.players[ctx.player_count - 1].player_number == ctx.player_count);
-    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK);
     assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_OK);
     assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
-    assert(!ctx.players[count - 1].ready);
-    assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
+    int64_t current_host = ctx.host_user_id;
     int number_before = ctx.players[0].player_number;
 
-    assert(match_begin_countdown(&ctx, 2, 100) == START_GAME_OK);
+    assert(match_begin_countdown(&ctx, current_host, 100) == START_GAME_OK);
     uint64_t first = ctx.countdown_id;
     assert(ctx.countdown_deadline_ms == 10100 && ctx.state == MATCH_STATE_COUNTDOWN);
-    assert(match_begin_countdown(&ctx, 2, 101) == START_GAME_ERR_INVALID_STATE);
-    assert(match_set_ready(&ctx, 2, false, &changed) == LOBBY_CHANGE_INVALID_STATE);
+    assert(match_begin_countdown(&ctx, current_host, 101) == START_GAME_ERR_INVALID_STATE);
     assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_INVALID_STATE);
     assert(match_finish_countdown(&ctx, first, 10099) == START_GAME_ERR_INVALID_STATE);
     assert(match_remove_player(&ctx, count));
@@ -1033,14 +1020,14 @@ static void test_lobby_countdown_v13(void) {
     assert(ctx.state == MATCH_STATE_LOBBY);
 
     assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
-    assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
-    assert(match_begin_countdown(&ctx, 2, 20000) == START_GAME_OK);
+    current_host = ctx.host_user_id;
+    assert(match_begin_countdown(&ctx, current_host, 20000) == START_GAME_OK);
     assert(match_finish_countdown(&ctx, first, 30000) == START_GAME_ERR_INVALID_STATE);
     assert(match_finish_countdown(&ctx, ctx.countdown_id, 30000) == START_GAME_OK);
     assert(ctx.state == MATCH_STATE_SELECTING_MAIN && ctx.players[0].player_number == number_before);
     assert(match_finish_countdown(&ctx, ctx.countdown_id, 30001) == START_GAME_ERR_INVALID_STATE);
   }
-  puts("[PASS] V1.3 Ready, limits, unique numbers and 10-second countdown.");
+  puts("[PASS] V1.3 Lobby limits, sequential numbers, host succession and 10-second countdown.");
 }
 
 static void test_p12_skip_and_successor(void) {

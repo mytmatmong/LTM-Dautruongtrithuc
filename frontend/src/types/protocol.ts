@@ -25,7 +25,7 @@ const result = z.object({ type: z.literal('ROUND_RESULT'), round_id: id,
 const scored = z.object({ user_id: id, score: integer })
 const match = z.object({ match_id: id })
 const scopedRound = match.extend({ round_id: id })
-const lobbyPlayer = user.extend({ ready: z.boolean(), is_host: z.boolean(), player_number: id.max(100) })
+const lobbyPlayer = user.extend({ is_host: z.boolean(), player_number: id.max(100) })
 const finalScore = user.extend({ player_number: id, score: integer, bring_home: integer, rank: id,
   role: integer, status: integer })
 const decisionError = z.object({ code: z.string(), message: z.string().optional() })
@@ -33,14 +33,14 @@ const fieldsOk = { status: z.literal('ok') }
 const ok = <T extends string, P extends z.ZodType>(type: T, payload: P) =>
   z.object({ type: z.literal(type), ...fieldsOk, payload })
 const replyTypes = ['REGISTER_RESULT', 'LOGIN_RESULT', 'LOGOUT_RESULT', 'JOIN_LOBBY_RESULT',
-  'LEAVE_LOBBY_RESULT', 'GET_LOBBY_RESULT', 'SET_READY_RESULT', 'START_GAME_RESULT',
-  'SELECTION_ANSWER_RESULT', 'ANSWER_ACK', 'SKIP_RESULT', 'CHAT_RESULT', 'RECONNECT_RESULT',
+  'LEAVE_LOBBY_RESULT', 'START_GAME_RESULT',
+  'SELECTION_ANSWER_RESULT', 'ANSWER_ACK', 'SKIP_RESULT', 'RECONNECT_RESULT',
   'GET_MATCH_STATE_RESULT', 'MATCH_HISTORY_RESULT', 'MATCH_DETAIL_RESULT', 'LEADERBOARD_RESULT'] as const
 const errorReply = z.object({ type: z.enum(replyTypes), status: z.literal('error'),
   error: decisionError.optional(), error_code: z.string().optional() })
   .refine(data => data.error !== undefined || data.error_code !== undefined)
 const ack = z.object({ type: z.enum(['LOGOUT_RESULT', 'LEAVE_LOBBY_RESULT',
-  'GET_LOBBY_RESULT', 'SET_READY_RESULT', 'CHAT_RESULT', 'RECONNECT_RESULT', 'GET_MATCH_STATE_RESULT']),
+  'RECONNECT_RESULT', 'GET_MATCH_STATE_RESULT']),
   ...fieldsOk })
 const page = <R extends z.ZodType>(row: R) => z.object({ rows: z.array(row), count,
   limit: id, offset: count, has_more: z.boolean() }).refine(value => value.count === value.rows.length)
@@ -94,8 +94,6 @@ export const messageSchema = z.union([
   match.extend({ type: z.literal('GAME_FINISHED'), payload: z.object({ reason: z.string(),
     winner_user_id: integer, winner_username: z.string(), total_rounds: count, cycle_rounds: count,
     main_generation: count, final_scores: z.array(finalScore) }) }),
-  user.extend({ type: z.literal('CHAT_EVENT'), match_id: id,
-    scope: z.enum(['LOBBY', 'ROUND_RESULT', 'POSTGAME']), message: z.string() }),
   match.extend({ type: z.literal('MATCH_STATE'), phase: z.enum(['WAITING', 'COUNTDOWN',
     'SELECTING_MAIN', 'ANNOUNCING_MAIN', 'ROUND_ACTIVE', 'ROUND_EVALUATING',
     'ROUND_ANNOUNCING', 'ANNOUNCING_SUCCESSOR', 'TRANSITION']),
@@ -118,13 +116,11 @@ type PageRequest = { offset?: number; limit?: number }
 type RoundRequest = { match_id: number; round_id: number; phase_id: number; question_id: number }
 export type ClientRequest = (
   | { type: 'REGISTER' | 'LOGIN'; username: string; password: string }
-  | { type: 'JOIN_LOBBY' | 'LEAVE_LOBBY' | 'GET_LOBBY' | 'START_GAME' | 'LOGOUT' }
-  | { type: 'SET_READY'; ready: boolean }
+  | { type: 'JOIN_LOBBY' | 'LEAVE_LOBBY' | 'START_GAME' | 'LOGOUT' }
   | { type: 'SELECTION_ANSWER'; match_id: number; selection_attempt: number; question_id: number; choice: string }
   | ({ type: 'ANSWER_SUBMIT'; choice: string } & RoundRequest)
   | ({ type: 'SKIP_REQUEST' } & RoundRequest)
   | { type: 'RECONNECT' | 'GET_MATCH_STATE'; match_id: number }
-  | { type: 'CHAT_SEND'; message: string }
   | ({ type: 'GET_MATCH_HISTORY' | 'GET_LEADERBOARD' } & PageRequest)
   | ({ type: 'GET_MATCH_DETAIL'; match_id: number; section?: 'SUMMARY' | 'MY_RESULT' | 'PLAYERS' | 'ROUNDS' } & PageRequest)
 ) & { session_id?: string }

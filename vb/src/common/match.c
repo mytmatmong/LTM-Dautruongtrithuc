@@ -153,17 +153,6 @@ const MatchPlayer *match_lobby_member(const MatchContext *ctx, int64_t user_id,
              ? player : NULL;
 }
 
-LobbyChangeResult match_set_ready(MatchContext *ctx, int64_t user_id,
-                                 bool ready, bool *changed) {
-  *changed = false;
-  int i = member_index(ctx, user_id);
-  if (i < 0) return LOBBY_CHANGE_NOT_MEMBER;
-  if (ctx->state != MATCH_STATE_LOBBY) return LOBBY_CHANGE_INVALID_STATE;
-  *changed = ctx->players[i].ready != ready;
-  ctx->players[i].ready = ready;
-  return LOBBY_CHANGE_OK;
-}
-
 LobbyChangeResult match_leave_lobby(MatchContext *ctx, int64_t user_id) {
   if (member_index(ctx, user_id) < 0) return LOBBY_CHANGE_NOT_MEMBER;
   if (ctx->state != MATCH_STATE_LOBBY) return LOBBY_CHANGE_INVALID_STATE;
@@ -182,7 +171,6 @@ static StartGameResult countdown_requirements(const MatchContext *ctx,
   for (int i = 0; i < ctx->player_count; ++i) {
     const MatchPlayer *p = &ctx->players[i];
     int number = p->player_number;
-    if (!p->ready) return START_GAME_ERR_NOT_READY;
     if (p->status != PLAYER_STATUS_LOBBY || number < 1 ||
         number > MAX_MATCH_PLAYERS || seen[number])
       return START_GAME_ERR_INVALID_STATE;
@@ -235,9 +223,8 @@ int match_build_lobby_updated(const MatchContext *ctx, char *out_buf,
     if (!json_escape(ctx->players[i].username, escaped_name, sizeof(escaped_name))) return -1;
     int n =
         snprintf(out_buf + written, out_size - written,
-                 "%s{\"user_id\":%" PRId64 ",\"username\":\"%s\",\"ready\":%s,\"is_host\":%s,\"player_number\":%d}",
+                 "%s{\"user_id\":%" PRId64 ",\"username\":\"%s\",\"is_host\":%s,\"player_number\":%d}",
                  (i > 0 ? "," : ""), ctx->players[i].user_id, escaped_name,
-                 ctx->players[i].ready ? "true" : "false",
                  !ctx->host_policy_pending && ctx->players[i].user_id == ctx->host_user_id ? "true" : "false",
                  ctx->players[i].player_number);
 
@@ -365,10 +352,6 @@ int match_build_start_game_result(StartGameResult res, char *out_buf,
   case START_GAME_ERR_HOST_PENDING:
     err_code = "HOST_POLICY_PENDING";
     err_msg = "Host succession policy is pending";
-    break;
-  case START_GAME_ERR_NOT_READY:
-    err_code = "NOT_READY";
-    err_msg = "All players must be ready";
     break;
   case START_GAME_ERR_INVALID_STATE:
     err_code = "INVALID_STATE";

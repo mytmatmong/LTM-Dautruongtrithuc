@@ -6,7 +6,7 @@ import { decodeMessage } from '../../types/protocol'
 const token = 'sess_' + 'a'.repeat(32)
 const login = { type: 'LOGIN_RESULT', status: 'ok', session_id: token, payload: { user_id: 5, username: 'Tester' } }
 const roster = { type: 'LOBBY_UPDATED', match_id: 9, player_count: 1, phase: 'WAITING', host_user_id: 5,
-  players: [{ user_id: 5, username: 'Tester', ready: false, is_host: true, player_number: 21 }] }
+  players: [{ user_id: 5, username: 'Tester', is_host: true, player_number: 21 }] }
 const question = { type: 'ROUND_STARTED', match_id: 9, payload: {
   round_id: 2, phase_id: 2, question_id: 10, content: 'Câu hỏi', options: { A: 'Một', B: 'Hai', C: 'Ba', D: 'Bốn' }, main_generation: 2,
   main_user_id: 5, sub_timeout_seconds: 15, main_timeout_seconds: 30, total_rounds: 1, cycle_round: 1, skip_remaining: 1,

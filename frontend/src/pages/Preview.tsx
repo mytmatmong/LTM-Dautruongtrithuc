@@ -17,7 +17,7 @@ const board = names.map((username, index) => ({ user_id: index + 1, username, ra
   total_points: index === 0 ? 24500 : index <= 2 ? 21800 : 19000 - index * 850 }))
 const roster = (size: number): Seat[] => Array.from({ length: size }, (_, index) => ({
   number: index + 1, me: index === 0, host: index === 0, name: names[index % names.length] + (index >= names.length ? ' ' + (index + 1) : ''),
-  ready: true, score: [150, 125, 110, 105][index % 4],
+  score: [150, 125, 110, 105][index % 4],
 }))
 
 // Samples exist only in the development route.
@@ -45,17 +45,12 @@ function startLobbyClock(): Clock {
 }
 
 function SampleLobby({ size, scenario }: { size: number; scenario: string | null }) {
-  const [mineReady, setReady] = useState(true)
   const [inside, setInside] = useState(true)
   const [clock, setClock] = useState(() => scenario === 'countdown' ? startLobbyClock() : undefined)
-  const [lines, setLines] = useState([{ username: 'Quang Huy', message: 'Chào mọi người, mình sẵn sàng rồi!' },
-    { username: 'Khánh Linh', message: 'Chúc cả phòng thi tốt nhé.' }])
   const countdown = clock !== undefined
-  return <LobbyView seats={inside ? roster(size).map(seat => seat.me ? { ...seat, ready: mineReady } : seat) : []}
+  return <LobbyView seats={inside ? roster(size) : []}
     connected phase={countdown ? 'COUNTDOWN' : 'WAITING'} clock={clock}
-    actions={{ ready: () => setReady(!mineReady), start: () => setClock(startLobbyClock()),
-      join: () => setInside(true), leave: () => setInside(false) }}
-    lines={lines} send={!countdown ? message => { setLines([...lines, { username: name, message }]); return true } : undefined} />
+    actions={{ start: () => setClock(startLobbyClock()), leave: () => setInside(false) }} />
 }
 
 function SampleGame({ scenario, onReconnect }: { scenario: string; onReconnect: () => void }) {
@@ -67,7 +62,7 @@ function SampleGame({ scenario, onReconnect }: { scenario: string; onReconnect: 
   const waiting = scenario === 'waiting'
   const selectable = ['main', 'sub', 'selection', 'long'].includes(scenario)
   const showingQuestion = selectable || result || ['waiting', 'submitted', 'disconnected'].includes(scenario)
-  const rows = roster(100).map((seat, index) => ({ ...seat, host: false, ready: undefined,
+  const rows = roster(100).map((seat, index) => ({ ...seat, host: false,
     main: !beforeRoles && index === (role === 'MAIN' ? 0 : 1), eliminated: (scenario === 'eliminated' && index === 0) || (result && index === 6),
     answered: !beforeRoles && index > 1 && index % 4 !== 0,
     name: scenario === 'long' && index === 0 ? 'Nguyễn Hoàng Minh Anh Trần Phương Thảo' : seat.name }))
@@ -78,7 +73,7 @@ function SampleGame({ scenario, onReconnect }: { scenario: string; onReconnect: 
     eliminated: 'Bạn đã bị loại', disconnected: 'Đang chờ kết nối', exhausted: 'Hết ngân hàng câu hỏi', finished: 'Trận đã kết thúc' }
   const outcomes: Record<string, string> = { 'main-right': 'MAIN trả lời đúng.', 'main-wrong': 'MAIN trả lời sai.',
     'sub-right': 'Bạn trả lời đúng.', 'sub-wrong': 'Bạn trả lời sai.', timeout: 'MAIN hết thời gian.',
-    eliminated: 'Bạn đã bị loại. Máy chủ gửi RETURN_HOME để đưa bạn về trang chủ.', skip: 'MAIN đã bỏ qua câu hỏi.' }
+    eliminated: 'Bạn đã bị loại (điểm mang về: 0). Bạn vẫn ở lại phòng để theo dõi trận đấu và không thể chọn đáp án.', skip: 'MAIN đã bỏ qua câu hỏi.' }
   const model: GameModel = {
     role: beforeRoles ? undefined : role,
     title: result ? labels[scenario] ?? 'Công bố kết quả lượt' : labels[scenario] ?? 'Câu hỏi đang diễn ra',

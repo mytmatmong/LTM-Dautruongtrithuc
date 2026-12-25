@@ -36,13 +36,10 @@ function privateState() {
     joinedMatch: undefined as number | undefined,
     lobbyNotice: undefined as string | undefined,
     lobbyError: undefined as string | undefined,
-    lobbyPending: undefined as { action: LobbyAction; ack: boolean; ready?: boolean; matchId?: number } | undefined,
-    chatPending: false,
-    chatError: undefined as string | undefined,
+    lobbyPending: undefined as { action: LobbyAction; ack: boolean; matchId?: number } | undefined,
     game: undefined as Game | undefined,
     departure: undefined as Departure | undefined,
     final: undefined as EventOf<'GAME_FINISHED'> | undefined,
-    chat: [] as EventOf<'CHAT_EVENT'>[],
     requestError: undefined as string | undefined,
     resumeMatchId: undefined as number | undefined,
     resumeUserId: undefined as number | undefined,
@@ -115,11 +112,9 @@ export function outgoing(request: ClientRequest) {
   if (request.type === 'GET_LEADERBOARD') patch.leaderboardOffset = request.offset ?? 0
   if (Object.hasOwn(lobbyReplies, request.type)) {
     patch.lobbyPending = { action: request.type as LobbyAction, ack: false,
-      matchId: request.type === 'JOIN_LOBBY' ? undefined : useArena.getState().lobby?.match_id,
-      ready: request.type === 'SET_READY' ? request.ready : undefined }
+      matchId: request.type === 'JOIN_LOBBY' ? undefined : useArena.getState().lobby?.match_id }
     patch.lobbyError = undefined
   }
-  if (request.type === 'CHAT_SEND') Object.assign(patch, { chatPending: true, chatError: undefined })
   const game = useArena.getState().game
   if (game && isGameplayRequest(request)) patch.game = { ...game, action: { request, status: 'pending' } }
   useArena.setState(patch)
@@ -134,7 +129,6 @@ export function applyEvent(event: ServerMessage, acknowledged?: GameplayRequest)
     if (pending?.ack && next.lobby && next.lobby.match_id === pending.matchId) {
       const mine = next.lobby.players.find(row => row.user_id === next.auth?.userId)
       if (mine && (pending.action === 'JOIN_LOBBY' ||
-        (pending.action === 'SET_READY' && mine.ready === pending.ready) ||
         (pending.action === 'START_GAME' && next.lobby.phase !== 'WAITING'))) patch.lobbyPending = undefined
     }
     return { ...patch, ...meta }
@@ -152,8 +146,7 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
   if ('status' in event && event.status === 'error') {
     const code = event.error?.code ?? event.error_code ?? 'UNKNOWN'
     if (state.auth && code === 'UNAUTHORIZED' && ['LOGOUT_RESULT', 'LEADERBOARD_RESULT', 'MATCH_HISTORY_RESULT',
-      'MATCH_DETAIL_RESULT', 'JOIN_LOBBY_RESULT', 'GET_LOBBY_RESULT', 'LEAVE_LOBBY_RESULT',
-      'SET_READY_RESULT', 'CHAT_RESULT', 'RECONNECT_RESULT'].includes(event.type))
+      'MATCH_DETAIL_RESULT', 'JOIN_LOBBY_RESULT', 'LEAVE_LOBBY_RESULT', 'RECONNECT_RESULT'].includes(event.type))
       return { ...privateState(), ...(event.type === 'RECONNECT_RESULT' ?
         { resumeMatchId: state.resumeMatchId, resumeUserId: state.resumeUserId } : {}),
       sessionNotice: 'Phiên đăng nhập không còn hiệu lực. Vui lòng đăng nhập lại.' }
@@ -161,7 +154,6 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
       const key = queries[event.type as keyof typeof queries]
       return { [key]: { ...state[key], loading: false, error: code } }
     }
-    if (event.type === 'CHAT_RESULT') return { requestError: code, chatPending: false, chatError: code }
     if (state.lobbyPending && event.type === lobbyReplies[state.lobbyPending.action])
       return { requestError: code, lobbyPending: undefined, lobbyError: code }
     if (event.type === 'RECONNECT_RESULT')
@@ -189,22 +181,17 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
     case 'MATCH_HISTORY_RESULT':
       return { [queries[event.type]]: { ...state[queries[event.type]], loading: false, error: undefined, page: event.payload } }
     case 'LEAVE_LOBBY_RESULT':
-      return { requestError: undefined, lobby: undefined, countdown: undefined, chat: [], lobbyPending: undefined,
-        lobbyNotice: undefined, lobbyError: undefined, chatPending: false, chatError: undefined,
+      return { requestError: undefined, lobby: undefined, countdown: undefined, lobbyPending: undefined,
+        lobbyNotice: undefined, lobbyError: undefined,
         leftLobby: state.lobby?.match_id, joinedMatch: undefined }
     case 'JOIN_LOBBY_RESULT':
-      return { final: undefined, departure: undefined, chat: [], joinedMatch: event.payload.match_id, leftLobby: undefined, lobbyNotice: undefined,
+      return { final: undefined, departure: undefined, joinedMatch: event.payload.match_id, leftLobby: undefined, lobbyNotice: undefined,
         resumeMatchId: undefined, resumeUserId: undefined, recovery: { pending: false },
         lobbyPending: state.lobbyPending?.action === 'JOIN_LOBBY'
           ? { ...state.lobbyPending, ack: true, matchId: event.payload.match_id } : state.lobbyPending }
-    case 'SET_READY_RESULT':
     case 'START_GAME_RESULT':
       return state.lobbyPending && event.type === lobbyReplies[state.lobbyPending.action]
         ? { lobbyPending: { ...state.lobbyPending, ack: true } } : {}
-    case 'GET_LOBBY_RESULT':
-      return state.lobbyPending?.action === 'GET_LOBBY' ? { lobbyPending: undefined } : {}
-    case 'CHAT_RESULT':
-      return { chatPending: false, chatError: undefined }
     case 'LOBBY_UPDATED': {
       if (event.match_id <= state.retiredMatch || (state.lobby && event.match_id < state.lobby.match_id)) return {}
       if (event.match_id === state.leftLobby || (state.joinedMatch !== undefined && event.match_id !== state.joinedMatch) ||
@@ -217,7 +204,7 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
       const isHostNow = !!mineNow?.is_host || event.host_user_id === state.auth.userId
       let nextNotice = event.phase !== 'WAITING' ? undefined : state.lobbyNotice
       if (event.phase === 'WAITING' && state.lobby?.phase === 'COUNTDOWN') {
-        nextNotice = 'Máy chủ đã hủy đếm ngược. Hãy kiểm tra danh sách và trạng thái sẵn sàng.'
+        nextNotice = 'Máy chủ đã hủy đếm ngược. Hãy kiểm tra lại danh sách người chơi.'
       } else if (sameLobby && !wasHost && isHostNow) {
         nextNotice = 'Bạn đã được dồn lên vị trí số 01 và trở thành chủ phòng! Bạn có quyền bắt đầu trận đấu.'
       } else if (prevMine && mineNow && mineNow.player_number < prevMine.player_number) {
@@ -265,21 +252,21 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
           pendingSnapshot: undefined, resumeMatchId: undefined, resumeUserId: undefined, recovery: { pending: false } }
         : { recovery: { pending: false, error: 'SNAPSHOT_UNAVAILABLE' } }
     case 'SELECTION_QUESTION':
-      if (!game?.eligible || game.fault || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
+      if (!game || game.fault || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
         event.payload.selection_attempt <= game.attempt) return {}
       return { game: { ...game, attempt: event.payload.selection_attempt, question: event, action: undefined, snapshot: undefined,
         clock: { receivedAt: performance.now(), remainingMs: event.payload.timeout_seconds * 1000 } } }
     case 'ROLE_ASSIGNED':
-      if (!game?.eligible || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
+      if (!game || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
         event.payload.selection_attempt !== game.attempt || event.payload.question_id !== game.question?.payload.question_id) return {}
       return { game: { ...game, phase: 'ANNOUNCING_MAIN', question: undefined, action: undefined, snapshot: undefined, main: event.payload.main_user_id,
         clock: { receivedAt: performance.now(), remainingMs: event.payload.announcement_seconds * 1000 },
-        role: event.payload.players.find(player => player.user_id === state.auth?.userId)?.role,
+        role: game.elimination !== undefined ? undefined : event.payload.players.find(player => player.user_id === state.auth?.userId)?.role,
         scores: event.payload.players.map(player => ({ user_id: player.user_id, score: player.score_units,
           role: player.role === 'MAIN' ? 1 : 2, status: 1 })),
         activeCount: event.payload.player_count, skipRemaining: event.payload.skip_remaining } }
     case 'SELECTION_RETRY':
-      if (!game?.eligible || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
+      if (!game || game.id !== event.match_id || game.phase !== 'SELECTING_MAIN' ||
         event.selection_attempt !== game.attempt) return {}
       return { game: { ...game, question: undefined, action: undefined, clock: undefined } }
     case 'SELECTION_STOPPED':
@@ -287,18 +274,18 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
       return { game: { ...game, phase: 'TRANSITION', question: undefined, action: undefined, clock: undefined,
         fault: event.reason === 'QUESTION_BANK_EXHAUSTED' ? undefined : event.reason } }
     case 'ROUND_STARTED':
-      if (!game?.eligible || game.fault || game.id !== event.match_id || event.payload.round_id <= game.round ||
+      if (!game || game.fault || game.id !== event.match_id || event.payload.round_id <= game.round ||
         event.payload.main_generation < game.generation) return {}
       return { game: { ...game, round: event.payload.round_id, generation: event.payload.main_generation,
         phase: 'ROUND_ACTIVE', question: event, roundQuestion: event, action: undefined,
         snapshot: undefined, result: undefined, eliminatedThisRound: undefined, main: event.payload.main_user_id,
         completed: event.payload.total_rounds, cycle: event.payload.cycle_round,
-        role: event.payload.main_user_id === state.auth.userId ? 'MAIN' : 'SUB',
+        role: game.elimination !== undefined ? undefined : event.payload.main_user_id === state.auth.userId ? 'MAIN' : 'SUB',
         clock: { receivedAt: performance.now(), remainingMs: 1000 * (event.payload.main_user_id === state.auth.userId
           ? event.payload.main_timeout_seconds : event.payload.sub_timeout_seconds) },
         skipRemaining: event.payload.skip_remaining } }
     case 'ROUND_RESULT': {
-      if (!game?.eligible || game.id !== event.payload.match_id || event.round_id !== game.round ||
+      if (!game || game.id !== event.payload.match_id || event.round_id !== game.round ||
         event.payload.main_generation !== game.generation ||
         (game.roundQuestion && event.payload.question_id !== game.roundQuestion.payload.question_id) ||
         !['ROUND_ACTIVE', 'ROUND_EVALUATING'].includes(game.phase)) return {}
@@ -312,16 +299,17 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
         scores: event.payload.deltas.map(delta => ({ user_id: delta.user_id, score: delta.new_score,
           status: delta.status, role: delta.role })),
         skipRemaining: event.payload.deltas.find(delta => delta.user_id === game.main)?.skip_remaining ?? game.skipRemaining,
-        elimination: mine?.bring_home ?? undefined, snapshot: undefined } }
+        elimination: mine?.bring_home ?? game.elimination, snapshot: undefined } }
     }
     case 'SCORE_UPDATED':
       if (!game?.result || game.phase !== 'ROUND_ANNOUNCING' || game.id !== event.match_id || game.round !== event.payload.round_id) return {}
       return { game: { ...game, scores: event.payload.scores } }
     case 'MAIN_CHANGED':
-      if (!game?.eligible || game.id !== event.match_id || game.round !== event.round_id ||
+      if (!game || game.id !== event.match_id || game.round !== event.round_id ||
         event.main_generation <= game.generation) return {}
       return { game: { ...game, phase: 'ANNOUNCING_SUCCESSOR', main: event.main_user_id,
-        generation: event.main_generation, role: event.main_user_id === state.auth.userId ? 'MAIN' : 'SUB',
+        generation: event.main_generation,
+        role: game.elimination !== undefined ? undefined : event.main_user_id === state.auth.userId ? 'MAIN' : 'SUB',
         cycle: 0, result: undefined, roundQuestion: undefined, action: undefined, snapshot: undefined,
         scores: game.scores?.map(row => row.user_id === event.main_user_id ? { ...row, score: event.score, role: 1 } : row),
         clock: { receivedAt: performance.now(), remainingMs: event.announcement_seconds * 1000 },
@@ -335,35 +323,21 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
         roundQuestion: undefined, action: undefined, snapshot: undefined } }
     case 'PLAYER_ELIMINATED':
       if (!game?.result || game.round !== event.round_id || game.elimination === undefined) return {}
-      return { game: { ...game, eligible: false, question: undefined, elimination: event.bring_home }, resumeMatchId: undefined }
+      return { game: { ...game, eligible: false, role: undefined, elimination: event.bring_home }, resumeMatchId: undefined }
     case 'MATCH_ENDED_NO_WINNER':
       return game?.elimination !== undefined ? { game: { ...game, noWinner: true } } : {}
     case 'RETURN_HOME':
       if (!game || game.elimination === undefined || event.reason !== 'ELIMINATED') return {}
-      return { lobby: undefined, countdown: undefined, game: undefined, resumeMatchId: undefined, chat: [], joinedMatch: undefined,
+      return { lobby: undefined, countdown: undefined, game: undefined, resumeMatchId: undefined, joinedMatch: undefined,
         resumeUserId: undefined, history: { loading: false }, detail: { loading: false },
         departure: { id: game.id, bringHome: game.elimination, noWinner: game.noWinner, fault: game.fault },
         retiredMatch: Math.max(state.retiredMatch, game.id) }
     case 'GAME_FINISHED':
-      if (!game?.eligible || game.fault || game.elimination !== undefined || event.match_id !== game.id) return {}
+      if (!game || game.fault || event.match_id !== game.id) return {}
       return { final: event, lobby: undefined, game: undefined, resumeMatchId: undefined, joinedMatch: undefined,
         resumeUserId: undefined, history: { loading: false }, detail: { loading: false }, leaderboard: { loading: false },
-        chat: [], retiredMatch: Math.max(state.retiredMatch, event.match_id) }
-    case 'CHAT_EVENT':
-      if (event.match_id !== (event.scope === 'POSTGAME' ? state.final?.match_id :
-        event.scope === 'LOBBY' ? state.lobby?.match_id : game?.id)) return {}
-      if (event.scope === 'LOBBY' && state.lobby?.phase !== 'WAITING') return {}
-      if (event.scope === 'ROUND_RESULT' && (!game?.eligible || game.elimination !== undefined ||
-        game.phase !== 'ROUND_ANNOUNCING')) return {}
-      return { chat: [...state.chat, event].slice(-100) }
+        retiredMatch: Math.max(state.retiredMatch, event.match_id) }
     default:
       return {}
   }
-}
-
-export function canChat(state: State) {
-  if (!state.auth || state.connection !== 'CONNECTED') return false
-  if (state.game) return state.game.eligible && state.game.elimination === undefined &&
-    !state.game.fault && state.game.phase === 'ROUND_ANNOUNCING'
-  return state.lobby?.phase === 'WAITING' || !!state.final
 }

@@ -77,8 +77,6 @@ AuthMsgType parse_message_type(const char *json_str) {
     if (strcmp(type_str, "LOGOUT") == 0) return MSG_TYPE_LOGOUT;
     if (strcmp(type_str, "JOIN_LOBBY") == 0) return MSG_TYPE_JOIN_LOBBY;
     if (strcmp(type_str, "LEAVE_LOBBY") == 0) return MSG_TYPE_LEAVE_LOBBY;
-    if (strcmp(type_str, "SET_READY") == 0) return MSG_TYPE_SET_READY;
-    if (strcmp(type_str, "GET_LOBBY") == 0) return MSG_TYPE_GET_LOBBY;
     if (strcmp(type_str, "JOIN_LOBBY_RESULT") == 0) return MSG_TYPE_JOIN_LOBBY_RESULT;
     if (strcmp(type_str, "LOBBY_UPDATED") == 0) return MSG_TYPE_LOBBY_UPDATED;
     if (strcmp(type_str, "START_GAME") == 0) return MSG_TYPE_START_GAME;
@@ -94,7 +92,6 @@ AuthMsgType parse_message_type(const char *json_str) {
     if (strcmp(type_str, "GET_MATCH_HISTORY") == 0) return MSG_TYPE_GET_MATCH_HISTORY;
     if (strcmp(type_str, "GET_MATCH_DETAIL") == 0) return MSG_TYPE_GET_MATCH_DETAIL;
     if (strcmp(type_str, "GET_LEADERBOARD") == 0) return MSG_TYPE_GET_LEADERBOARD;
-    if (strcmp(type_str, "CHAT_SEND") == 0) return MSG_TYPE_CHAT_SEND;
     if (strcmp(type_str, "SKIP_REQUEST") == 0) return MSG_TYPE_SKIP_REQUEST;
     if (strcmp(type_str, "ANSWER_SUBMIT") == 0) return MSG_TYPE_ANSWER_SUBMIT;
     if (strcmp(type_str, "ANSWER_ACK") == 0) return MSG_TYPE_ANSWER_ACK;

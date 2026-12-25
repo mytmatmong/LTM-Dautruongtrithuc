@@ -5,21 +5,21 @@ import { Avatar, ProgressBar } from './ui'
 export const choices = ['A', 'B', 'C', 'D'] as const
 export type Choice = (typeof choices)[number]
 
-export type Seat = { number: number; name: string; me?: boolean; host?: boolean; ready?: boolean;
+export type Seat = { number: number; name: string; me?: boolean; host?: boolean;
   main?: boolean; eliminated?: boolean; answered?: boolean; online?: boolean; score?: number }
 
-const SeatCell = memo(function SeatCell({ number, name, me, host, ready, main, eliminated, answered, online, score }:
+const SeatCell = memo(function SeatCell({ number, name, me, host, main, eliminated, answered, online, score }:
   Omit<Seat, 'name'> & { name?: string }) {
   const label = String(number).padStart(2, '0')
   const details = [name ?? 'Trống', host && 'Chủ phòng', me && 'Bạn', main && 'MAIN', eliminated && 'Bị loại',
-    answered && 'Đã trả lời', ready === true && 'Sẵn sàng', ready === false && 'Chưa sẵn sàng',
+    answered && 'Đã trả lời',
     online === false && 'Mất kết nối', score !== undefined && nf.format(score) + ' điểm'].filter(Boolean).join(' · ')
-  return <li data-slot={name ? 'occupied' : 'empty'} data-ready={ready || undefined} data-me={me || undefined}
+  return <li data-slot={name ? 'occupied' : 'empty'} data-me={me || undefined}
     data-main={main || undefined} data-eliminated={eliminated || undefined} data-score={score} className="seat" title={label + ' · ' + details}>
     <span className="seat-number">{label}{me && <span className="seat-me-tag">Bạn</span>}</span>
     {name && <span className="seat-symbol" aria-hidden="true">
       {eliminated ? <X size={13} /> : online === false ? <WifiOff size={13} /> :
-        host || main ? <Crown size={13} /> : ready || answered ? <Check size={13} /> : <span />}</span>}
+        host || main ? <Crown size={13} /> : answered ? <Check size={13} /> : <span />}</span>}
     <span className="seat-name" aria-hidden="true">{name || '–'}</span>
     {score !== undefined && <small className="seat-score" aria-hidden="true">{nf.format(score)} đ</small>}
     <span className="sr-only">{details}</span>

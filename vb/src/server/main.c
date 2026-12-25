@@ -86,8 +86,6 @@ static MatchPlayer g_postgame[MAX_MATCH_PLAYERS];
 static int g_postgame_count;
 static int64_t g_postgame_match;
 static unsigned g_pending_answers;
-/* Protected by the match lock. Multiple Ready mutations may share a roster. */
-static bool g_ready_roster_pending;
 static bool g_queue_metrics;
 static bool g_request_metrics;
 static bool g_transport_metrics;
@@ -98,9 +96,6 @@ typedef struct {
   uint64_t sequence;
   AuthMsgType kind;
   bool pending;
-  bool chat_open;
-  int64_t chat_match_id;
-  MatchState chat_phase;
 } AnswerReceipt;
 
 #ifdef _WIN32
@@ -471,7 +466,6 @@ static bool remove_route_player(int route) {
 }
 
 static void enqueue_lobby_snapshot(int joining_route) {
-  g_ready_roster_pending = false;
   char payload[NET_MAX_MSG_LEN + 1];
   int length = match_build_lobby_updated(&g_active_match, payload, sizeof(payload));
   for (int i = 0; i < g_active_match.player_count; ++i) {
@@ -565,19 +559,6 @@ static const unsigned char *lobby_field(const char *message, const char *name,
   return found;
 }
 
-static bool lobby_ready_value(const char *message, bool *ready) {
-  bool duplicate;
-  const unsigned char *key = lobby_field(message, "ready", &duplicate);
-  if (!key || duplicate) return false;
-  const unsigned char *value = key + sizeof("\"ready\"") - 1;
-  json_space(&value);
-  ++value; /* colon */
-  json_space(&value);
-  if (*value != 't' && *value != 'f') return false;
-  *ready = *value == 't';
-  return true;
-}
-
 static void lobby_session(const char *message, const char *bound, char *token,
                           size_t cap) {
   bool duplicate;
@@ -620,7 +601,7 @@ static void enqueue_selection_notice(const char *type, const char *reason) {
       ",\"question_id\":%" PRId64 ",\"reason\":\"%s\"}\n", type,
       g_active_match.match_id, g_active_match.selection_attempt,
       g_active_match.selection_question_id, reason);
-  int count = match_get_active_player_sockets(&g_active_match, false, routes,
+  int count = match_get_active_player_sockets(&g_active_match, true, routes,
                                                MAX_MATCH_PLAYERS);
   enqueue_group(routes, count, frame, sizeof(frame), length);
 }
@@ -666,26 +647,13 @@ static void finish_match(const char *reason, int64_t winner) {
 
   lock_match();
   int routes[MAX_MATCH_PLAYERS];
-  int count = match_get_active_player_sockets(&g_active_match, false, routes, MAX_MATCH_PLAYERS);
-  bool all_wrong = strcmp(reason, "ALL_WRONG") == 0;
+  int count = match_get_active_player_sockets(&g_active_match, true, routes, MAX_MATCH_PLAYERS);
   if (saved != DB_SUCCESS) {
     record_match_fault("MATCH_FINALIZATION_FAILED");
     const char error[] = "{\"type\":\"ERROR\",\"error\":{\"code\":\"MATCH_FINALIZATION_FAILED\"}}\n";
     enqueue_group(routes, count, error, sizeof(error), sizeof(error)-1);
   } else {
     enqueue_group(routes, count, frame, sizeof(frame), length);
-  }
-  if (all_wrong) {
-    const char no_winner[] = "{\"type\":\"MATCH_ENDED_NO_WINNER\",\"reason\":\"ALL_WRONG\"}\n";
-    const char failure[] = "{\"type\":\"ERROR\",\"error\":{\"code\":\"MATCH_FINALIZATION_FAILED\"}}\n";
-    const char home[] = "{\"type\":\"RETURN_HOME\",\"reason\":\"ELIMINATED\"}\n";
-    for (int i = 0; i < g_active_match.player_count; ++i) {
-      const MatchPlayer *p = &g_active_match.players[i];
-      if (p->socket_fd < 0 || p->eliminated_round != g_active_match.current_round) continue;
-      if (saved == DB_SUCCESS) enqueue_frame(p->socket_fd, no_winner, sizeof(no_winner), sizeof(no_winner)-1);
-      else enqueue_frame(p->socket_fd, failure, sizeof(failure), sizeof(failure)-1);
-      enqueue_frame(p->socket_fd, home, sizeof(home), sizeof(home)-1);
-    }
   }
   if (saved == DB_SUCCESS && g_active_match.match_id < INT64_MAX) {
     g_postgame_count = 0;
@@ -724,7 +692,7 @@ static void broadcast_selection_question(void) {
   } else {
     char frame[NET_MAX_MSG_LEN + 1];
     int routes[MAX_MATCH_PLAYERS];
-    int count = match_get_active_player_sockets(&g_active_match, false, routes,
+    int count = match_get_active_player_sockets(&g_active_match, true, routes,
                                                 MAX_MATCH_PLAYERS);
     if (!count || !match_setup_selection_question(&g_active_match, question.question_id,
                           question.correct_choice[0], mask, match_get_server_time_ns())) {
@@ -749,7 +717,7 @@ static int round_recipient_routes(int *routes) {
   for (int i = 0; i < g_active_match.player_count; ++i) {
     const MatchPlayer *p = &g_active_match.players[i];
     if (p->socket_fd >= 0 && (p->status == PLAYER_STATUS_ACTIVE ||
-        (p->status == PLAYER_STATUS_ELIMINATED && p->eliminated_round == g_active_match.current_round)))
+        p->status == PLAYER_STATUS_ELIMINATED))
       routes[count++] = p->socket_fd;
   }
   return count;
@@ -762,16 +730,6 @@ static void enqueue_round_announcement_end(uint64_t previous_generation) {
       "{\"type\":\"ROUND_ANNOUNCEMENT_ENDED\",\"match_id\":%" PRId64
       ",\"round_id\":%d}\n", g_active_match.match_id, g_active_match.current_round);
   enqueue_group(routes, round_recipient_routes(routes), frame, sizeof(frame), length);
-  for (int i = 0; i < g_active_match.player_count; ++i) {
-    const MatchPlayer *p = &g_active_match.players[i];
-    if (p->socket_fd < 0) continue;
-    if (p->status == PLAYER_STATUS_ELIMINATED && p->eliminated_round == g_active_match.current_round &&
-        !(g_active_match.pending_end && g_active_match.pending_winner_id < 0 &&
-          g_active_match.finish_reason && strcmp(g_active_match.finish_reason, "ALL_WRONG") == 0)) {
-      const char home[] = "{\"type\":\"RETURN_HOME\",\"reason\":\"ELIMINATED\"}\n";
-      enqueue_frame(p->socket_fd, home, sizeof(home), sizeof(home) - 1);
-    }
-  }
   if (previous_generation == g_active_match.main_generation) return;
   for (int i = 0; i < g_active_match.player_count; ++i) {
     const MatchPlayer *p = &g_active_match.players[i];
@@ -785,7 +743,7 @@ static void enqueue_round_announcement_end(uint64_t previous_generation) {
         ",\"announcement_seconds\":%d}\n", g_active_match.match_id, g_active_match.current_round,
         p->user_id, name, p->player_number, p->score_units, g_active_match.main_generation,
         g_active_match.pending_end ? 0 : 5);
-    int count = match_get_active_player_sockets(&g_active_match, false, routes, MAX_MATCH_PLAYERS);
+    int count = match_get_active_player_sockets(&g_active_match, true, routes, MAX_MATCH_PLAYERS);
     enqueue_group(routes, count, frame, sizeof(frame), length);
     return;
   }
@@ -817,7 +775,6 @@ static void *timer_watcher_thread(void *arg)
     int64_t terminal_winner = -1;
 
     lock_match();
-    if (g_ready_roster_pending) enqueue_lobby_update();
     if (g_active_match.state == MATCH_STATE_COUNTDOWN) {
       uint64_t now_ms = lobby_now_ms();
       if (now_ms >= g_active_match.countdown_deadline_ms) {
@@ -866,7 +823,7 @@ static void *timer_watcher_thread(void *arg)
             "{\"type\":\"MAIN_ANNOUNCEMENT_ENDED\",\"match_id\":%" PRId64
             ",\"round_id\":%d,\"main_generation\":%" PRIu64 "}\n",
             g_active_match.match_id, g_active_match.current_round, generation);
-        int count = match_get_active_player_sockets(&g_active_match, false, routes, MAX_MATCH_PLAYERS);
+        int count = match_get_active_player_sockets(&g_active_match, true, routes, MAX_MATCH_PLAYERS);
         enqueue_group(routes, count, frame, sizeof(frame), length);
       }
     }
@@ -971,7 +928,7 @@ static void *timer_watcher_thread(void *arg)
       if (saved != DB_SUCCESS) {
         int routes[MAX_MATCH_PLAYERS];
         lock_match();
-        int count = match_get_active_player_sockets(&g_active_match, false, routes, MAX_MATCH_PLAYERS);
+        int count = match_get_active_player_sockets(&g_active_match, true, routes, MAX_MATCH_PLAYERS);
         unlock_match();
         const char error[] = "{\"type\":\"ERROR\",\"error\":{\"code\":\"ROUND_FINALIZATION_FAILED\"}}\n";
         enqueue_group(routes, count, error, sizeof(error), sizeof(error) - 1);
@@ -989,7 +946,7 @@ static void *timer_watcher_thread(void *arg)
 static void enqueue_role_assigned(void) {
   char frame[NET_MAX_MSG_LEN + 1];
   int routes[MAX_MATCH_PLAYERS];
-  int count = match_get_active_player_sockets(&g_active_match, false, routes,
+  int count = match_get_active_player_sockets(&g_active_match, true, routes,
                                               MAX_MATCH_PLAYERS);
   int length = match_build_role_assigned(&g_active_match, frame, sizeof(frame));
   lock_db();
@@ -1050,7 +1007,7 @@ static void broadcast_round_started(void) {
   int length = match_build_round_started(&g_active_match, round_id, q.content,
                             q.options_json, TIMEOUT_SUB_SECONDS, round_buf,
                             sizeof(round_buf));
-  count = match_get_active_player_sockets(&g_active_match, false, sock_list,
+  count = match_get_active_player_sockets(&g_active_match, true, sock_list,
                                           MAX_MATCH_PLAYERS);
   if (length > 0 && (size_t)length < sizeof(round_buf)) {
     memcpy(g_question_event, round_buf, (size_t)length + 1);
@@ -1238,86 +1195,6 @@ static const char *sync_participant(AuthMsgType type, int route, int64_t uid, co
   if (p->socket_fd != route) retire_previous_route(p->socket_fd);
   p->socket_fd = route;
   snprintf(p->session_token, sizeof(p->session_token), "%s", token);
-  return NULL;
-}
-
-#define CHAT_LIMIT 512
-#define CHAT_INTERVAL_NS UINT64_C(750000000)
-static bool chat_message(const char *raw, const unsigned char **value, int *size) {
-  bool duplicate;
-  const unsigned char *key = lobby_field(raw, "message", &duplicate);
-  if (!key || duplicate) return false;
-  const unsigned char *start = key + sizeof("\"message\"") - 1;
-  json_space(&start);
-  ++start;
-  json_space(&start);
-  const unsigned char *end = start;
-  if (!json_wire_string(&end) || end-start <= 2 || end-start > CHAT_LIMIT+2) return false;
-  bool visible = false;
-  for (const unsigned char *p = start+1; p < end-1; ++p) {
-    if (*p != ' ') visible = true;
-    if (*p != '\\') continue;
-    ++p;
-    if (*p == 'u') {
-      char hex[5] = {0};
-      memcpy(hex, p+1, 4);
-      unsigned long code = strtoul(hex, NULL, 16);
-      if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return false;
-      p += 4;
-      if (code >= 0xd800 && code <= 0xdbff) {
-        if (end-p < 8 || p[1] != '\\' || p[2] != 'u') return false;
-        memcpy(hex, p+3, 4);
-        unsigned long low = strtoul(hex, NULL, 16);
-        if (low < 0xdc00 || low > 0xdfff) return false;
-        p += 6;
-      } else if (code >= 0xdc00 && code <= 0xdfff) return false;
-    } else if (!strchr("\"\\/", *p)) return false;
-  }
-  *value = start;
-  *size = (int)(end-start);
-  return visible;
-}
-
-static const char *send_chat(int route, int64_t uid, const char *token, const char *raw, AnswerReceipt receipt) {
-  MatchContext *m = &g_active_match;
-  MatchPlayer *players = m->players, *sender = NULL;
-  int count = m->player_count;
-  int64_t match_id = m->match_id;
-  bool postgame = false;
-  for (int i = 0; i < count; ++i)
-    if (players[i].user_id == uid && players[i].socket_fd == route &&
-        strcmp(players[i].session_token, token) == 0) sender = &players[i];
-  if (!sender && m->state == MATCH_STATE_LOBBY) {
-    players = g_postgame;
-    count = g_postgame_count;
-    match_id = g_postgame_match;
-    postgame = true;
-    for (int i = 0; i < count; ++i)
-      if (players[i].user_id == uid && players[i].socket_fd == route &&
-          strcmp(players[i].session_token, token) == 0) sender = &players[i];
-  }
-  if (!sender || sender->status == PLAYER_STATUS_ELIMINATED) return "NOT_IN_ROOM";
-  if (!receipt.chat_open || m->match_id != receipt.chat_match_id || m->state != receipt.chat_phase)
-    return "CHAT_LOCKED";
-  const unsigned char *message;
-  int size;
-  if (!chat_message(raw, &message, &size)) return "INVALID_MESSAGE";
-  uint64_t now = match_get_server_time_ns();
-  if (sender->chat_last_ns && now - sender->chat_last_ns < CHAT_INTERVAL_NS) return "RATE_LIMITED";
-  char name[USERNAME_MAX_LEN * 6 + 1];
-  if (!json_escape(sender->username, name, sizeof(name))) return "INVALID_MESSAGE";
-  char frame[1024];
-  int len = snprintf(frame, sizeof(frame),
-      "{\"type\":\"CHAT_EVENT\",\"match_id\":%" PRId64 ",\"scope\":\"%s\","
-      "\"user_id\":%" PRId64 ",\"username\":\"%s\",\"message\":%.*s}\n",
-      match_id, postgame ? "POSTGAME" : m->state == MATCH_STATE_LOBBY ? "LOBBY" : "ROUND_RESULT",
-      uid, name, size, (const char *)message);
-  if (len < 0 || (size_t)len >= sizeof(frame)) return "INVALID_MESSAGE";
-  sender->chat_last_ns = now;
-  for (int i = 0; i < count; ++i)
-    if (players[i].socket_fd >= 0 &&
-        (players[i].status == PLAYER_STATUS_ACTIVE || players[i].status == PLAYER_STATUS_LOBBY))
-      enqueue_with_limit(players[i].socket_fd, frame, sizeof(frame), len, true, false);
   return NULL;
 }
 
@@ -1536,25 +1413,20 @@ static void process_client_message(int route, const char *raw_msg,
              type == MSG_TYPE_GET_LEADERBOARD) {
     history_request(type, route, *thread_user_id, thread_session_id, raw_msg);
     return;
-  } else if (type == MSG_TYPE_RECONNECT || type == MSG_TYPE_GET_MATCH_STATE ||
-             type == MSG_TYPE_CHAT_SEND) {
+  } else if (type == MSG_TYPE_RECONNECT || type == MSG_TYPE_GET_MATCH_STATE) {
     char token[64] = {0};
     lobby_session(raw_msg, thread_session_id, token, sizeof(token));
     int64_t uid = 0;
     const char *error = "UNAUTHORIZED";
-    const char *response = type == MSG_TYPE_CHAT_SEND ? "CHAT_RESULT" :
-        type == MSG_TYPE_RECONNECT ? "RECONNECT_RESULT" : "GET_MATCH_STATE_RESULT";
+    const char *response = type == MSG_TYPE_RECONNECT ? "RECONNECT_RESULT" : "GET_MATCH_STATE_RESULT";
     lock_match();
     lock_db();
     bool valid = *thread_user_id > 0 && token[0] && strcmp(token, thread_session_id) == 0 &&
         db_session_validate(g_db, token, &uid, NULL, 0) == DB_SUCCESS && uid == *thread_user_id;
     if (valid) {
-      if (type == MSG_TYPE_CHAT_SEND) error = send_chat(route, uid, token, raw_msg, receipt);
-      else {
-        int size;
-        char snapshot[NET_MAX_MSG_LEN + 1];
-        error = sync_participant(type, route, uid, token, raw_msg, snapshot, sizeof(snapshot), &size);
-      }
+      int size;
+      char snapshot[NET_MAX_MSG_LEN + 1];
+      error = sync_participant(type, route, uid, token, raw_msg, snapshot, sizeof(snapshot), &size);
     }
     unlock_db();
     int length = lobby_reply(reply_buf, sizeof(reply_buf), response, error);
@@ -1595,23 +1467,17 @@ static void process_client_message(int route, const char *raw_msg,
       unlock_match();
       return;
     }
-  } else if (type == MSG_TYPE_START_GAME || type == MSG_TYPE_SET_READY ||
-             type == MSG_TYPE_LEAVE_LOBBY || type == MSG_TYPE_GET_LOBBY) {
+  } else if (type == MSG_TYPE_START_GAME || type == MSG_TYPE_LEAVE_LOBBY) {
     char token[64] = {0};
     lobby_session(raw_msg, thread_session_id, token, sizeof(token));
     int64_t uid = 0;
     char user[64];
-    bool profile = g_request_metrics && type == MSG_TYPE_SET_READY;
-    uint64_t waiting_at = profile ? match_get_server_time_ns() : 0;
     lock_db();
-    uint64_t db_at = profile ? match_get_server_time_ns() : 0;
     bool authorized = token[0] &&
         db_session_validate(g_db, token, &uid, user, sizeof(user)) == DB_SUCCESS;
     unlock_db();
 
-    uint64_t match_wait_at = profile ? match_get_server_time_ns() : 0;
     lock_match();
-    uint64_t match_at = profile ? match_get_server_time_ns() : 0;
     const MatchPlayer *member = authorized ?
         match_lobby_member(&g_active_match, uid, route, token) : NULL;
     if (type == MSG_TYPE_START_GAME) {
@@ -1634,42 +1500,17 @@ static void process_client_message(int route, const char *raw_msg,
     } else {
       bool changed = false;
       const char *error = !authorized ? "UNAUTHORIZED" : !member ? "NOT_IN_LOBBY" : NULL;
-      const char *response = type == MSG_TYPE_SET_READY ? "SET_READY_RESULT" :
-                             type == MSG_TYPE_LEAVE_LOBBY ? "LEAVE_LOBBY_RESULT" :
-                             "GET_LOBBY_RESULT";
-      if (!error && type == MSG_TYPE_GET_LOBBY && member->status != PLAYER_STATUS_LOBBY)
-        error = "INVALID_STATE";
-      if (!error && type != MSG_TYPE_GET_LOBBY) {
-        LobbyChangeResult result = LOBBY_CHANGE_OK;
-        bool ready = false;
-        if (type == MSG_TYPE_SET_READY) {
-          if (!lobby_ready_value(raw_msg, &ready)) error = "INVALID_INPUT";
-          else result = match_set_ready(&g_active_match, uid, ready, &changed);
-        } else {
-          result = match_leave_lobby(&g_active_match, uid);
-          changed = result == LOBBY_CHANGE_OK;
-        }
+      if (!error) {
+        LobbyChangeResult result = match_leave_lobby(&g_active_match, uid);
+        changed = result == LOBBY_CHANGE_OK;
         if (result == LOBBY_CHANGE_INVALID_STATE) error = "INVALID_STATE";
         if (result == LOBBY_CHANGE_HOST_PENDING) error = "HOST_POLICY_PENDING";
       }
-      int length = lobby_reply(reply_buf, sizeof(reply_buf), response, error);
+      int length = lobby_reply(reply_buf, sizeof(reply_buf), "LEAVE_LOBBY_RESULT", error);
       enqueue_frame(route, reply_buf, sizeof(reply_buf), length);
-      if (!error && changed) {
-        if (type == MSG_TYPE_SET_READY) g_ready_roster_pending = true;
-        else enqueue_lobby_update();
-      }
-      if (!error && type == MSG_TYPE_GET_LOBBY) {
-        char roster[NET_MAX_MSG_LEN + 1];
-        int size = match_build_lobby_updated(&g_active_match, roster, sizeof(roster));
-        enqueue_frame(route, roster, sizeof(roster), size);
-      }
+      if (!error && changed) enqueue_lobby_update();
     }
     unlock_match();
-    if (profile)
-      fprintf(stderr, "ARENA_REQUEST type=SET_READY_RESULT route=%d db_wait_ns=%" PRIu64
-              " db_ns=%" PRIu64 " match_wait_ns=%" PRIu64 " match_ns=%" PRIu64 "\n", route,
-              db_at - waiting_at, match_wait_at - db_at, match_at - match_wait_at,
-              match_get_server_time_ns() - match_at);
     return;
   } else if (type == MSG_TYPE_SELECTION_ANSWER) {
     char token[64] = {0};
@@ -1782,12 +1623,6 @@ static NetStatus receive_with_receipt(socket_t socket, NetRecvBuffer *rb, char *
     uint64_t received_ns = status == NET_STATUS_OK ? match_get_server_time_ns() : 0;
     AuthMsgType kind = status == NET_STATUS_OK ? parse_message_type(out) : MSG_TYPE_UNKNOWN;
     receipt->kind = kind;
-    if (kind == MSG_TYPE_CHAT_SEND) {
-      receipt->chat_open = g_active_match.state == MATCH_STATE_LOBBY ||
-                           g_active_match.state == MATCH_STATE_ROUND_ANNOUNCING;
-      receipt->chat_match_id = g_active_match.match_id;
-      receipt->chat_phase = g_active_match.state;
-    }
     if (kind == MSG_TYPE_SELECTION_ANSWER || kind == MSG_TYPE_ANSWER_SUBMIT ||
         kind == MSG_TYPE_SKIP_REQUEST) {
       receipt->received_ns = received_ns;

@@ -212,15 +212,12 @@ static int interactive(socket_t socket) {
         return EXIT_FAILURE;
     }
 #endif
-    puts("Enter JSON for REGISTER/LOGIN or use: join leave ready unready roster start selection answer A skip resume ID sync ID remaining chat TEXT history [offset] leaderboard [offset] matchdetail ID [section [offset]] quit");
+    puts("Enter JSON for REGISTER/LOGIN or use: join leave start selection answer A skip resume ID sync ID remaining history [offset] leaderboard [offset] matchdetail ID [section [offset]] quit");
     char line[NET_MAX_MSG_LEN + 1];
     char selection_request[256];
     const struct { const char *command; const char *message; } commands[] = {
         {"join", "{\"type\":\"JOIN_LOBBY\"}\n"},
         {"leave", "{\"type\":\"LEAVE_LOBBY\"}\n"},
-        {"ready", "{\"type\":\"SET_READY\",\"ready\":true}\n"},
-        {"unready", "{\"type\":\"SET_READY\",\"ready\":false}\n"},
-        {"roster", "{\"type\":\"GET_LOBBY\"}\n"},
         {"start", "{\"type\":\"START_GAME\"}\n"},
     };
     int result = EXIT_SUCCESS;
@@ -232,7 +229,6 @@ static int interactive(socket_t socket) {
             fputs("Line too long or missing LF\n", stderr);
             continue;
         }
-        char chat_request[6 * 512 + 64];
         const char *request = line;
         if (line[0] != '{') {
             line[strcspn(line, "\r\n")] = '\0';
@@ -268,16 +264,6 @@ static int interactive(socket_t socket) {
                          "{\"type\":\"%s\",\"match_id\":%" PRIu64 "}\n",
                          resume ? "RECONNECT" : "GET_MATCH_STATE", id);
                 request = selection_request;
-            }
-            if (strncmp(line, "chat ", 5) == 0) {
-                char message[6 * 512 + 1];
-                if (!json_escape(line+5, message, sizeof(message)) || strlen(message) > 512) {
-                    fputs("Invalid chat message\n", stderr);
-                    continue;
-                }
-                snprintf(chat_request, sizeof(chat_request),
-                         "{\"type\":\"CHAT_SEND\",\"message\":\"%s\"}\n", message);
-                request = chat_request;
             }
             if (strcmp(line, "skip") == 0) {
                 CLI_LOCK(&cli);
