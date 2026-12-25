@@ -3,19 +3,44 @@ param(
     [Parameter(Mandatory, Position=0)]
     [ValidateSet('start','stop','health','start-backend','stop-backend','start-gateway','start-frontend')]
     [string]$Action,
-    [ValidatePattern('^/home/van/LTM-Arena100(?:-p24/run\.[A-Za-z0-9]+/ops)?$')]
-    [string]$RemoteRoot = '/home/van/LTM-Arena100',
-    [ValidateSet('192.168.56.102','127.0.0.1')]
-    [string]$Bind = '192.168.56.102',
-    [ValidateSet('192.168.56.102','127.0.0.1')]
-    [string]$TcpHost = '192.168.56.102',
-    [ValidateRange(1,65535)][int]$TcpPort = 8080,
-    [ValidateRange(1,65535)][int]$GatewayPort = 3001,
-    [ValidateRange(1,65535)][int]$WebPort = 5173,
+    [ValidatePattern('^($|/[A-Za-z0-9_./-]+)$')]
+    [string]$RemoteRoot = '',
+    [string]$SshTarget = '',
+    [string]$Bind = '',
+    [string]$TcpHost = '',
+    [ValidateRange(0,65535)][int]$TcpPort = 0,
+    [ValidateRange(0,65535)][int]$GatewayPort = 0,
+    [ValidateRange(0,65535)][int]$WebPort = 0,
     [switch]$Development
 )
 $ErrorActionPreference = 'Stop'
-$project = Split-Path -Parent $PSScriptRoot
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+. (Join-Path $PSScriptRoot 'load-env.ps1')
+
+if ([string]::IsNullOrWhiteSpace($RemoteRoot)) {
+    $RemoteRoot = if ($env:ARENA_REMOTE_ROOT) { $env:ARENA_REMOTE_ROOT } else { '/home/van/LTM-Arena100' }
+}
+if ([string]::IsNullOrWhiteSpace($SshTarget)) {
+    $SshTarget = if ($env:ARENA_SSH_TARGET) { $env:ARENA_SSH_TARGET } else { 'van@192.168.56.102' }
+}
+if ([string]::IsNullOrWhiteSpace($Bind)) {
+    $Bind = if ($env:ARENA_BIND_IP) { $env:ARENA_BIND_IP } else { '192.168.56.102' }
+}
+if ([string]::IsNullOrWhiteSpace($TcpHost)) {
+    $TcpHost = if ($env:ARENA_TCP_HOST) { $env:ARENA_TCP_HOST } else { '192.168.56.102' }
+}
+if ($TcpPort -eq 0) {
+    $TcpPort = if ($env:ARENA_TCP_PORT) { [int]$env:ARENA_TCP_PORT } else { 8080 }
+}
+if ($GatewayPort -eq 0) {
+    $GatewayPort = if ($env:ARENA_GATEWAY_PORT) { [int]$env:ARENA_GATEWAY_PORT } else { 3001 }
+}
+if ($WebPort -eq 0) {
+    $WebPort = if ($env:ARENA_WEB_PORT) { [int]$env:ARENA_WEB_PORT } else { 5173 }
+}
+
+$project = (Split-Path -Parent $PSScriptRoot).TrimEnd('\', '/')
 $origin = "http://127.0.0.1:$WebPort"
 $url = "ws://127.0.0.1:$GatewayPort/ws"
 $runtime = Join-Path $project "build/managed/$GatewayPort-$WebPort"
@@ -26,13 +51,18 @@ $frontendRoot = Join-Path $project 'frontend'
 $sshFlags = @('-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=8')
 
 function Backend([string]$command) {
-    ssh @sshFlags van@192.168.56.102 "bash '$RemoteRoot/deploy/backend.sh' '$command' '$RemoteRoot' '$Bind' '$TcpPort'"
+    ssh @sshFlags $SshTarget "bash '$RemoteRoot/deploy/backend.sh' '$command' '$RemoteRoot' '$Bind' '$TcpPort'"
     if ($LASTEXITCODE -ne 0) { throw "Backend $command failed, exit $LASTEXITCODE" }
 }
 
 function Probe([string]$mode, [string]$name, [int]$portNumber) {
-    & $node (Join-Path $PSScriptRoot 'probe-upstream.mjs') $mode $name $portNumber $origin
-    if ($LASTEXITCODE -ne 0) { throw "$mode business probe failed at ${name}:$portNumber" }
+    Push-Location $project
+    try {
+        & $node 'scripts/probe-upstream.mjs' $mode $name $portNumber $origin
+        if ($LASTEXITCODE -ne 0) { throw "$mode business probe failed at ${name}:$portNumber" }
+    } finally {
+        Pop-Location
+    }
 }
 
 function Request-Http([string]$address) {
@@ -70,10 +100,11 @@ function Start-Managed([string]$service, [string]$directory, [string]$checkUrl, 
     if ($existing) { throw "$service HTTP port belongs to an unmanaged process" }
     $stop = Join-Path $runtime "$service.stop"
     if (Test-Path -LiteralPath $stop) { Remove-Item -LiteralPath $stop }
-    $entry = Join-Path $PSScriptRoot 'managed-node.mjs'
+    $entryRel = '../scripts/managed-node.mjs'
+    $stopRel = "../build/managed/$GatewayPort-$WebPort/$service.stop"
     $parameters = @{
         WindowStyle='Hidden'; PassThru=$true; FilePath=$node; WorkingDirectory=$directory
-        ArgumentList=@('--env-file-if-exists=.env', ('"{0}"' -f $entry), $mode, ('"{0}"' -f $stop))
+        ArgumentList=@('--env-file-if-exists=.env', $entryRel, $mode, $stopRel)
         RedirectStandardOutput=(Join-Path $runtime "$service.log")
         RedirectStandardError=(Join-Path $runtime "$service.err.log")
     }
@@ -143,7 +174,7 @@ try {
         'start-gateway' { Start-Gateway }
         'start-frontend' { Start-Frontend }
         'health' {
-            ssh @sshFlags van@192.168.56.102 'uptime; free -m; df -h /home/van'
+            ssh @sshFlags $SshTarget "uptime; free -m; df -h '$RemoteRoot'"
             if ($LASTEXITCODE -ne 0) { throw 'SSH health failed' }
             Backend status
             Probe tcp $TcpHost $TcpPort

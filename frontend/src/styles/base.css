@@ -208,7 +208,8 @@ nav a[aria-current="page"] { box-shadow: inset 0 -2px var(--cyan); }
 .seat[data-ready] { border-color: #34735f; background: #174239; color: var(--success); }
 .seat[data-main] { border-color: #a47a40; background: #442f24; color: var(--gold); }
 .seat[data-eliminated] { border-color: #795063; color: var(--danger); background: #412c3a; }
-.seat[data-me] { box-shadow: inset 0 0 0 1px var(--cyan); }
+.seat[data-me] { border-color: var(--cyan); box-shadow: 0 0 0 2px var(--cyan), 0 0 12px rgba(71, 215, 255, 0.28); }
+.seat-me-tag { margin-left: .28rem; padding: .04rem .26rem; border-radius: .25rem; background: var(--cyan); color: #041320; font-size: .56rem; font-weight: 800; vertical-align: middle; }
 .seat-number { font-weight: 830; line-height: 1.3; }
 .seat-symbol { min-width: .57rem; display: flex; justify-content: end; align-items: center; }
 .seat-symbol > span { border-radius: 50%; width: .36rem; height: .36rem; background: currentColor; }

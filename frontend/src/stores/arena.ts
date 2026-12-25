@@ -205,16 +205,28 @@ function reduce(state: State, event: ServerMessage, acknowledged?: GameplayReque
       return state.lobbyPending?.action === 'GET_LOBBY' ? { lobbyPending: undefined } : {}
     case 'CHAT_RESULT':
       return { chatPending: false, chatError: undefined }
-    case 'LOBBY_UPDATED':
+    case 'LOBBY_UPDATED': {
       if (event.match_id <= state.retiredMatch || (state.lobby && event.match_id < state.lobby.match_id)) return {}
       if (event.match_id === state.leftLobby || (state.joinedMatch !== undefined && event.match_id !== state.joinedMatch) ||
         !event.players.some(player => player.user_id === state.auth?.userId)) return {}
       if (game?.eligible && (event.match_id !== game.id || event.phase !== 'IN_GAME')) return {}
-      return { lobby: event, countdown: event.phase === 'COUNTDOWN' && event.match_id === state.lobby?.match_id
+      const sameLobby = state.lobby?.match_id === event.match_id
+      const prevMine = sameLobby ? state.lobby?.players.find(p => p.user_id === state.auth?.userId) : undefined
+      const mineNow = event.players.find(p => p.user_id === state.auth?.userId)
+      const wasHost = !!prevMine?.is_host || (sameLobby && state.lobby?.host_user_id === state.auth.userId)
+      const isHostNow = !!mineNow?.is_host || event.host_user_id === state.auth.userId
+      let nextNotice = event.phase !== 'WAITING' ? undefined : state.lobbyNotice
+      if (event.phase === 'WAITING' && state.lobby?.phase === 'COUNTDOWN') {
+        nextNotice = 'Máy chủ đã hủy đếm ngược. Hãy kiểm tra danh sách và trạng thái sẵn sàng.'
+      } else if (sameLobby && !wasHost && isHostNow) {
+        nextNotice = 'Bạn đã được dồn lên vị trí số 01 và trở thành chủ phòng! Bạn có quyền bắt đầu trận đấu.'
+      } else if (prevMine && mineNow && mineNow.player_number < prevMine.player_number) {
+        nextNotice = `Vị trí hàng chờ của bạn đã dồn lên số ${String(mineNow.player_number).padStart(2, '0')}.`
+      }
+      return { lobby: event, countdown: event.phase === 'COUNTDOWN' && sameLobby
         ? state.countdown : undefined,
-      lobbyNotice: event.phase === 'WAITING' && state.lobby?.phase === 'COUNTDOWN'
-        ? 'Máy chủ đã hủy đếm ngược. Hãy kiểm tra danh sách và trạng thái sẵn sàng.'
-        : event.phase !== 'WAITING' ? undefined : state.lobbyNotice }
+      lobbyNotice: nextNotice }
+    }
     case 'COUNTDOWN_STARTED':
     case 'COUNTDOWN_TICK':
       if (state.lobby?.match_id !== event.match_id || state.lobby.phase !== 'COUNTDOWN') return {}

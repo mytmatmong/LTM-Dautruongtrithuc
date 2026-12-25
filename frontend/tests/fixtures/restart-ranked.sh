@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -eu
-cd "$(dirname "$0")"
-case "$PWD" in
-  /home/van/LTM-Arena100-p20/run.*|/home/van/LTM-Arena100-p2[234]/run.*/regression/run.*|/home/van/LTM-Arena100-p24g/run.*/regression/run.*) ;;
-  *) exit 8;;
-esac
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+test -x "$PWD/vb/bin/server" || { echo "Missing vb/bin/server in $PWD" >&2; exit 8; }
 pid=$(cat server-43202.pid)
 case "$(ps -p "$pid" -o args=)" in
   "timeout 90m $PWD/vb/bin/server 43202 "*) kill -TERM "$pid";;

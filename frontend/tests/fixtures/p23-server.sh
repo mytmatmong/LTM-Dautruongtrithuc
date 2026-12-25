@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -eu
-cd "$(dirname "$0")"
-case "$PWD" in /home/van/LTM-Arena100-p2[34]/run.*|/home/van/LTM-Arena100-p24g/run.*) ;; *) exit 8;; esac
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+test -x "$PWD/vb/bin/server" || { echo "Missing vb/bin/server in $PWD" >&2; exit 8; }
 port=$2
 case "$port" in 43431|43432|43433|43434|43435) ;; *) exit 8;; esac
 db="$PWD/browser/p22-qa-$port.db"

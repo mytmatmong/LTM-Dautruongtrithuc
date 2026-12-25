@@ -1008,18 +1008,24 @@ static void test_lobby_countdown_v13(void) {
     assert(match_set_ready(&ctx, 1, false, &changed) == LOBBY_CHANGE_OK && changed);
     assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_ERR_NOT_READY);
     assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK);
-    assert(match_leave_lobby(&ctx, 1) == LOBBY_CHANGE_HOST_PENDING);
+    /* Khi host [0] (user 1) thoát, user 2 dồn lên [0] làm chủ phòng và có player_number = 1 */
+    assert(match_leave_lobby(&ctx, 1) == LOBBY_CHANGE_OK);
+    assert(ctx.host_user_id == 2);
+    assert(ctx.players[0].user_id == 2 && ctx.players[0].player_number == 1);
+    assert(match_join_lobby(&ctx, 1, "player1", "token1", 1) == JOIN_LOBBY_OK);
+    assert(ctx.players[ctx.player_count - 1].user_id == 1 && ctx.players[ctx.player_count - 1].player_number == ctx.player_count);
+    assert(match_set_ready(&ctx, 1, true, &changed) == LOBBY_CHANGE_OK);
     assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_OK);
     assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
     assert(!ctx.players[count - 1].ready);
     assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
     int number_before = ctx.players[0].player_number;
 
-    assert(match_begin_countdown(&ctx, 1, 100) == START_GAME_OK);
+    assert(match_begin_countdown(&ctx, 2, 100) == START_GAME_OK);
     uint64_t first = ctx.countdown_id;
     assert(ctx.countdown_deadline_ms == 10100 && ctx.state == MATCH_STATE_COUNTDOWN);
-    assert(match_begin_countdown(&ctx, 1, 101) == START_GAME_ERR_INVALID_STATE);
-    assert(match_set_ready(&ctx, 1, false, &changed) == LOBBY_CHANGE_INVALID_STATE);
+    assert(match_begin_countdown(&ctx, 2, 101) == START_GAME_ERR_INVALID_STATE);
+    assert(match_set_ready(&ctx, 2, false, &changed) == LOBBY_CHANGE_INVALID_STATE);
     assert(match_leave_lobby(&ctx, count) == LOBBY_CHANGE_INVALID_STATE);
     assert(match_finish_countdown(&ctx, first, 10099) == START_GAME_ERR_INVALID_STATE);
     assert(match_remove_player(&ctx, count));
@@ -1028,7 +1034,7 @@ static void test_lobby_countdown_v13(void) {
 
     assert(match_join_lobby(&ctx, count, "player", "token", count) == JOIN_LOBBY_OK);
     assert(match_set_ready(&ctx, count, true, &changed) == LOBBY_CHANGE_OK);
-    assert(match_begin_countdown(&ctx, 1, 20000) == START_GAME_OK);
+    assert(match_begin_countdown(&ctx, 2, 20000) == START_GAME_OK);
     assert(match_finish_countdown(&ctx, first, 30000) == START_GAME_ERR_INVALID_STATE);
     assert(match_finish_countdown(&ctx, ctx.countdown_id, 30000) == START_GAME_OK);
     assert(ctx.state == MATCH_STATE_SELECTING_MAIN && ctx.players[0].player_number == number_before);

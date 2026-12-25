@@ -43,30 +43,6 @@ void match_init(MatchContext *ctx, int64_t match_id) {
   ctx->current_round = 0;
   ctx->main_user_id = -1;
   ctx->winner_user_id = -1;
-  ctx->number_rng = (uint32_t)(match_get_server_time_ns() ^ (uint64_t)match_id);
-  if (!ctx->number_rng) ctx->number_rng = 1;
-}
-
-static int draw_player_number(MatchContext *ctx) {
-  bool taken[MAX_MATCH_PLAYERS + 1] = {false};
-  int available[MAX_MATCH_PLAYERS];
-  for (int i = 0; i < ctx->player_count; ++i)
-    taken[ctx->players[i].player_number] = true;
-  unsigned count = 0;
-  for (int n = 1; n <= MAX_MATCH_PLAYERS; ++n)
-    if (!taken[n]) available[count++] = n;
-
-  /* Local PRNG is serialized by the match lock. Reject modulo bias. */
-  uint32_t random;
-  uint32_t limit = UINT32_MAX - UINT32_MAX % count;
-  do {
-    random = ctx->number_rng;
-    random ^= random << 13;
-    random ^= random >> 17;
-    random ^= random << 5;
-    ctx->number_rng = random;
-  } while (random > limit);
-  return available[(random - 1) % count];
 }
 
 JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
@@ -108,7 +84,7 @@ JoinLobbyResult match_join_lobby(MatchContext *ctx, int64_t user_id,
   p->skip_count = 0;
   p->joined_at = time(NULL);
 
-  p->player_number = draw_player_number(ctx);
+  p->player_number = ctx->player_count + 1;
   if (!ctx->host_user_id) ctx->host_user_id = user_id;
   ctx->player_count++;
   return JOIN_LOBBY_OK;
@@ -127,12 +103,17 @@ bool match_remove_player(MatchContext *ctx, int64_t user_id) {
       ctx->player_count--;
       if (ctx->state == MATCH_STATE_COUNTDOWN) ctx->countdown_invalidated = true;
       if (ctx->state == MATCH_STATE_LOBBY || ctx->state == MATCH_STATE_COUNTDOWN) {
+        /* Dồn lại số thứ tự hàng chờ (1..player_count) không để ghế trống */
+        for (int k = 0; k < ctx->player_count; k++) {
+          ctx->players[k].player_number = k + 1;
+        }
+        /* Người đứng đầu hàng chờ [0] luôn là chủ phòng */
         if (ctx->player_count == 0) {
           ctx->host_user_id = 0;
-          ctx->host_policy_pending = false;
-        } else if (user_id == ctx->host_user_id) {
-          ctx->host_policy_pending = true;
+        } else {
+          ctx->host_user_id = ctx->players[0].user_id;
         }
+        ctx->host_policy_pending = false;
       }
       memset(&ctx->players[ctx->player_count], 0, sizeof(MatchPlayer));
       return true;
@@ -186,8 +167,6 @@ LobbyChangeResult match_set_ready(MatchContext *ctx, int64_t user_id,
 LobbyChangeResult match_leave_lobby(MatchContext *ctx, int64_t user_id) {
   if (member_index(ctx, user_id) < 0) return LOBBY_CHANGE_NOT_MEMBER;
   if (ctx->state != MATCH_STATE_LOBBY) return LOBBY_CHANGE_INVALID_STATE;
-  if (ctx->host_user_id == user_id && ctx->player_count > 1)
-    return LOBBY_CHANGE_HOST_PENDING;
   match_remove_player(ctx, user_id);
   return LOBBY_CHANGE_OK;
 }

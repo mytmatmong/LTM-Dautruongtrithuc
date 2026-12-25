@@ -6,9 +6,9 @@ import sys
 
 
 def seed(root, primary, partner):
-    if not re.fullmatch(r"/home/van/LTM-Arena100-(?:p2[34]|p24g)/run\.[A-Za-z0-9]+", str(root.resolve())):
-        raise ValueError("Expected a private Arena100 QA snapshot")
-    path = root / "browser/p22-qa-43435.db"
+    path = root.resolve() / "browser/p22-qa-43435.db"
+    if not path.is_file():
+        raise FileNotFoundError(f"Expected QA database at {path}")
     with sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True) as db:
         db.execute("PRAGMA foreign_keys=ON")
         player = db.execute("SELECT user_id FROM users WHERE username=?", (primary,)).fetchone()

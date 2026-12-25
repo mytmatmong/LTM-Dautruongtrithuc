@@ -68,7 +68,8 @@ export function LobbyView({ seats, phase = 'WAITING', countdown, clock, connecte
           {phase === 'COUNTDOWN' ? <><CountdownTimer seconds={countdown} clock={clock} label="Trận sắp bắt đầu" />
             {countdown === 0 && <p role="status">Đang chờ máy chủ mở trận.</p>}</> :
             <Badge tone={waiting ? 'cyan' : 'gold'}>{waiting ? 'Đang chờ' : 'Đang thi đấu'}</Badge>}
-          {mine ? <><p>{mine.host ? 'Bạn là chủ phòng.' : mine.ready ? 'Bạn đã sẵn sàng.' : 'Xác nhận khi bạn sẵn sàng.'}</p>
+          {mine ? <><div className="between"><span>Vị trí hàng chờ của bạn</span><Badge tone="cyan">Số {String(mine.number).padStart(2, '0')}</Badge></div>
+            <p>{mine.host ? 'Bạn là chủ phòng.' : mine.ready ? 'Bạn đã sẵn sàng.' : 'Xác nhận khi bạn sẵn sàng.'}</p>
             {mine.host && <Button tone="primary" busy={pending === 'START_GAME'} disabled={!startable} onClick={actions.start}><Play size={17} /> Bắt đầu trận đấu</Button>}
             <Button busy={pending === 'SET_READY'} disabled={!editable} onClick={actions.ready}><Check size={17} /> {mine.ready ? 'Hủy sẵn sàng' : 'Sẵn sàng'}</Button>
             <Button busy={pending === 'LEAVE_LOBBY'} disabled={!editable} onClick={actions.leave}><LogOut size={17} /> Rời phòng</Button>

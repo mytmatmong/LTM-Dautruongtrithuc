@@ -1903,10 +1903,65 @@ static void *handle_client_thread(void *arg)
 #endif
 }
 
+static void resolve_default_db_path(char *out, size_t out_cap) {
+  if (!out || out_cap == 0) return;
+  const char *env_db = getenv("ARENA_DB_PATH");
+  if (env_db && env_db[0] != '\0') {
+    snprintf(out, out_cap, "%s", env_db);
+    return;
+  }
+#ifdef _WIN32
+  wchar_t wexe[MAX_PATH];
+  DWORD wlen = GetModuleFileNameW(NULL, wexe, MAX_PATH);
+  if (wlen > 0 && wlen < MAX_PATH) {
+    char utf8_exe[MAX_PATH * 4];
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wexe, (int)wlen, utf8_exe,
+                                   (int)sizeof(utf8_exe) - 1, NULL, NULL);
+    if (ulen > 0) {
+      utf8_exe[ulen] = '\0';
+      char *slash = strrchr(utf8_exe, '\\');
+      if (!slash) slash = strrchr(utf8_exe, '/');
+      if (slash) {
+        *slash = '\0';
+        /* Nếu binary nằm trong thư mục bin/, lùi lên thư mục gốc dự án */
+        char *parent = strrchr(utf8_exe, '\\');
+        if (!parent) parent = strrchr(utf8_exe, '/');
+        if (parent && strcmp(parent + 1, "bin") == 0) {
+          *parent = '\0';
+        }
+        if ((size_t)snprintf(out, out_cap, "%s\\%s", utf8_exe, DEFAULT_DB_PATH) < out_cap) {
+          return;
+        }
+      }
+    }
+  }
+#else
+  char exe_path[4096];
+  ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+  if (len > 0) {
+    exe_path[len] = '\0';
+    char *slash = strrchr(exe_path, '/');
+    if (slash) {
+      *slash = '\0';
+      char *parent = strrchr(exe_path, '/');
+      if (parent && strcmp(parent + 1, "bin") == 0) {
+        *parent = '\0';
+      }
+      if ((size_t)snprintf(out, out_cap, "%s/%s", exe_path, DEFAULT_DB_PATH) < out_cap) {
+        return;
+      }
+    }
+  }
+#endif
+  snprintf(out, out_cap, "%s", DEFAULT_DB_PATH);
+}
+
 int main(int argc, char *argv[]) {
   const char *bind_ip = DEFAULT_HOST;
   int port = DEFAULT_PORT;
-  const char *db_path = DEFAULT_DB_PATH;
+  char default_db_buf[4096];
+  resolve_default_db_path(default_db_buf, sizeof(default_db_buf));
+  const char *db_path = default_db_buf;
 
   if (argc >= 2) {
     port = atoi(argv[1]);

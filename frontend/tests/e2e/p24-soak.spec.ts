@@ -106,11 +106,13 @@ test('soak Web Arena100 với một Chromium và các bot WebSocket', async ({ b
     stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
   })
   local?.on('message', message => events.emit('message', message))
+  const sshTarget = process.env.ARENA_SSH_TARGET ?? 'van@192.168.56.102'
+  const remoteNode = process.env.ARENA_REMOTE_NODE ?? 'node'
   const remote = qaSnapshot ? spawn('ssh.exe', ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    '-o', 'ServerAliveInterval=15', 'van@192.168.56.102',
+    '-o', 'ServerAliveInterval=15', sshTarget,
     `cd '${qaSnapshot}'; export GATEWAY_HOST=127.0.0.1 GATEWAY_PORT=${gatewayPort} TCP_HOST=127.0.0.1 ` +
     `TCP_PORT=${upstream} MAX_CONNECTIONS=100 ALLOWED_ORIGINS=${origin}; ` +
-    'exec /home/van/LTM-Arena100-p17/node-fixture/package/bin/node frontend/tests/e2e/gateway-qa.mjs'],
+    `exec ${remoteNode} frontend/tests/e2e/gateway-qa.mjs`],
   { stdio: ['pipe', 'pipe', 'inherit'] }) : undefined
   if (remote) createInterface({ input: remote.stdout }).on('line', (line: string) => events.emit('message', JSON.parse(line)))
   const gateway = local ?? remote!

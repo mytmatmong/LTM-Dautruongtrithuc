@@ -16,7 +16,7 @@ const SeatCell = memo(function SeatCell({ number, name, me, host, ready, main, e
     online === false && 'Mất kết nối', score !== undefined && nf.format(score) + ' điểm'].filter(Boolean).join(' · ')
   return <li data-slot={name ? 'occupied' : 'empty'} data-ready={ready || undefined} data-me={me || undefined}
     data-main={main || undefined} data-eliminated={eliminated || undefined} data-score={score} className="seat" title={label + ' · ' + details}>
-    <span className="seat-number">{label}</span>
+    <span className="seat-number">{label}{me && <span className="seat-me-tag">Bạn</span>}</span>
     {name && <span className="seat-symbol" aria-hidden="true">
       {eliminated ? <X size={13} /> : online === false ? <WifiOff size={13} /> :
         host || main ? <Crown size={13} /> : ready || answered ? <Check size={13} /> : <span />}</span>}

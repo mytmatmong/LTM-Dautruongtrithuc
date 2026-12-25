@@ -44,7 +44,21 @@ def main():
             assert not any(p["ready"] for p in roster["players"])
             assert all(not set(p) & {"session_id", "session_token", "password_hash"} for p in roster["players"])
 
-        expect_error(host.request("LEAVE_LOBBY"), "HOST_POLICY_PENDING")
+        assert host.request("LEAVE_LOBBY")["status"] == "ok"
+        promoted = guest.receive("LOBBY_UPDATED")
+        assert promoted["host_user_id"] == guest_id
+        assert promoted["players"][0]["user_id"] == guest_id and promoted["players"][0]["player_number"] == 1
+        assert host.request("JOIN_LOBBY")["status"] == "ok"
+        for client in (host, guest):
+            rejoined = client.receive("LOBBY_UPDATED")
+            assert rejoined["players"][0]["user_id"] == guest_id and rejoined["players"][0]["player_number"] == 1
+            assert rejoined["players"][1]["user_id"] == host_id and rejoined["players"][1]["player_number"] == 2
+        assert guest.request("LEAVE_LOBBY")["status"] == "ok"
+        back_to_host = host.receive("LOBBY_UPDATED")
+        assert back_to_host["host_user_id"] == host_id and back_to_host["players"][0]["player_number"] == 1
+        assert guest.request("JOIN_LOBBY")["status"] == "ok"
+        for client in (host, guest):
+            assert client.receive("LOBBY_UPDATED")["player_count"] == 2
         expect_error(host.request("SET_READY", ready="true"), "INVALID_INPUT")
         expect_error(host.request("SET_READY", ready=1), "INVALID_INPUT")
         expect_error(outside.request("SET_READY", ready=True, user_id=host_id), "NOT_IN_LOBBY")
